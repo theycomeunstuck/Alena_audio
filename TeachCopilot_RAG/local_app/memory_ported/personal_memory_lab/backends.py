@@ -12,6 +12,9 @@ from pathlib import Path
 from .archive import canonical
 
 
+NEO4J_URI = "bolt://127.0.0.1:17687"
+
+
 EXTRACTION_INSTRUCTIONS = (
     "Сохраняй дату и условия: вопрос учителя вместе с ответом ребёнка, помощь, "
     "исправление и неопределённость. Разовая просьба не является постоянным "
@@ -132,7 +135,7 @@ def make_graphiti(runtime, password):
     embeddings = Embeddings()
     llm = LocalLLM(config=LLMConfig(api_key="unused", model=runtime.model,
         small_model=runtime.model, base_url=runtime.base_url + "/v1", temperature=0), max_tokens=2048)
-    return Graphiti("bolt://127.0.0.1:17687", "neo4j", password, llm_client=llm,
+    return Graphiti(NEO4J_URI, "neo4j", password, llm_client=llm,
                     embedder=embeddings, cross_encoder=BGEReranker(), max_coroutines=1)
 
 
@@ -141,6 +144,7 @@ class GraphitiAdapter:
 
     def __init__(self, graph, archive, runtime=None):
         self.graph, self.archive, self.runtime = graph, archive, runtime
+        self.check_publication = None
 
     async def initialize(self):
         await self.graph.build_indices_and_constraints()
@@ -171,6 +175,8 @@ class GraphitiAdapter:
                     else:
                         episode_body = json.dumps({"observed_on": lesson["observed_on"],
                             "lesson_id": lesson["lesson_id"], "candidates": candidates}, ensure_ascii=False)
+                if self.check_publication is not None:
+                    await asyncio.to_thread(self.check_publication)
                 results.append(await self.graph.add_episode(name=f"{lesson['lesson_id']}:part:{position}",
                     episode_body=episode_body, source_description="Кандидаты из фрагмента исходного занятия в PostgreSQL",
                     reference_time=datetime.fromisoformat(lesson["observed_on"]).replace(tzinfo=timezone.utc),

@@ -58,7 +58,9 @@ ENV_FLAG_MAP = (
     ("experimental_personal_graph_enabled", "LOCAL_EXPERIMENTAL_PERSONAL_GRAPH"),
     ("context_tokens", "LOCAL_CONTEXT_TOKENS"),
     ("chat_model", "LOCAL_CHAT_MODEL"),
+    ("memory_model", "LOCAL_MEMORY_MODEL"),
     ("embedding_model", "LOCAL_EMBEDDING_MODEL"),
+    ("chat_reasoning", "LOCAL_CHAT_REASONING"),
     ("ollama_url", "OLLAMA_URL"),
 )
 THREE_SYNTHETIC_LESSONS = (
@@ -307,7 +309,8 @@ def check_ollama(settings, steps: StepLog, *, live: bool) -> bool:
     def model_present(name: str) -> bool:
         return name in names or (":" not in name and f"{name}:latest" in names)
 
-    missing = [name for name in dict.fromkeys((settings.embedding_model, settings.chat_model))
+    memory_model = getattr(settings, "memory_model", "") or settings.chat_model
+    missing = [name for name in dict.fromkeys((settings.embedding_model, settings.chat_model, memory_model))
                if not model_present(name)]
     embed_probe = {}
     try:
@@ -342,7 +345,9 @@ def check_ollama(settings, steps: StepLog, *, live: bool) -> bool:
     steps.add("ollama", "pass" if ok else "fail", {
         "url": base, "version": str((version or {}).get("version") or "?"),
         "chat_model": settings.chat_model, "embedding_model": settings.embedding_model,
+        "memory_model": memory_model,
         "models_present": not missing, "missing_models": missing,
+        "pull_commands": [f"ollama pull {name}" for name in missing],
         "embed_probe": embed_probe, "chat_probe": chat_probe,
     })
     return ok

@@ -10,7 +10,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not start the database. Start Docker Des
 if ($LASTEXITCODE -ne 0) { throw 'Database migration failed. The local API and memory worker were not started.' }
 $env:OLLAMA_HOST = '127.0.0.1:11435'
 $env:OLLAMA_NO_CLOUD = '1'
-$env:OLLAMA_CONTEXT_LENGTH = '8192'
+if (-not $env:OLLAMA_CONTEXT_LENGTH) { $env:OLLAMA_CONTEXT_LENGTH = '16384' }
 $env:OLLAMA_NUM_PARALLEL = '1'
 $env:OLLAMA_MAX_LOADED_MODELS = '2'
 $taskRuntime = Join-Path $taskRoot '.local\ollama\ollama.exe'

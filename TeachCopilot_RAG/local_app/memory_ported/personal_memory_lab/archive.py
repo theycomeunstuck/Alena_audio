@@ -27,6 +27,7 @@ class Archive:
 
     def __init__(self, database_url: str):
         self.database_url = database_url
+        self.memory_epoch = None
 
     def connect(self):
         return psycopg2.connect(self.database_url, connect_timeout=10)
@@ -214,7 +215,9 @@ class Archive:
 
     def claim(self, run_id, learner_id, lesson_id, backend):
         """Claim a single job; interrupted or failed writes need explicit repair."""
+        from ...memory_epoch import require_epoch
         with self.connect() as conn, conn.cursor() as cur:
+            require_epoch(cur, learner_id, self.memory_epoch)
             cur.execute("""INSERT INTO nirs_personal_memory.index_jobs
                 (run_id,learner_id,lesson_id,backend,state) VALUES (%s,%s,%s,%s,'pending')
                 ON CONFLICT DO NOTHING""", (run_id, learner_id, lesson_id, backend))
@@ -232,7 +235,9 @@ class Archive:
         return True
 
     def finish(self, run_id, learner_id, lesson_id, backend, error_type=None, metadata=None):
+        from ...memory_epoch import require_epoch
         with self.connect() as conn, conn.cursor() as cur:
+            require_epoch(cur, learner_id, self.memory_epoch)
             cur.execute("""UPDATE nirs_personal_memory.index_jobs SET state=%s,error_type=%s,metadata=%s,updated_at=now()
                 WHERE run_id=%s AND learner_id=%s AND lesson_id=%s AND backend=%s AND state='running'""",
                         ("uncertain" if error_type else "complete", error_type, Json(metadata or {}),

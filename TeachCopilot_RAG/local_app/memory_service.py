@@ -8,7 +8,7 @@ competencies are never written here.
 from __future__ import annotations
 
 from copy import deepcopy
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import date
 import json
 import logging
@@ -22,6 +22,7 @@ from local_app.memory_ported.clients import input_budget_diagnostic
 from local_app.memory_ported.methods import APPLICATION_METHODS, Memory, messages
 from .conversation_memory import (interest_messages, interest_schema, preference_projection,
                                   validate_interest_candidates)
+from .memory_epoch import MemoryErasedDuringProcessing, cancelled_by_erase, memory_publication
 from .memory_store import (DIALOGUE_CONTEXT_CHARS, SESSION_END_CONTEXT_CHARS,
                            MemoryQueueFullError, get_learner_memory_snapshot)
 from .memory_response_journal import (MemoryResponseJournal, ResponseJournalError,
@@ -42,6 +43,9 @@ STALE_RETRY_MARKERS = (
     "learner revision changed before personal graph indexing",
 )
 STATE_FIELDS = ("sources", "summary", "records", "blocks", "events")
+# Job kinds that read the archive to derive memory; the personal memory switch
+# cancels them. Lesson generation stays available and then uses no memory.
+DERIVED_JOB_KINDS = frozenset({"memory_update", "next_step", "session_process"})
 # Model purposes the unified application layer (client B) sends through this
 # worker's _call hook. They keep the journal, lease heartbeat and model
 # admission of the ordinary memory worker; budgets follow the writer rules.
@@ -50,6 +54,12 @@ UNIFIED_MODEL_PURPOSES = frozenset({
     "unified_personal_extract",
     "unified_session_summary_chunk",
     "unified_session_summary_reduce",
+})
+# Session summaries and extraction run on LOCAL_MEMORY_MODEL; teacher-facing
+# texts ("action", "lesson_generate") are answers and stay on the chat model.
+MEMORY_MODEL_PURPOSES = frozenset({
+    "summary", "extract", "extract_v2", "conversation_interests", "personal_graph_extract",
+    "unified_personal_extract", "unified_session_summary_chunk", "unified_session_summary_reduce",
 })
 TAIL_PRESENTATION_VERSION = "dialogue-pairs-v4-session-end-context"
 DIALOGUE_CONTEXT_NOTICE = (
@@ -304,20 +314,41 @@ def attach_session_summaries(store, context, learner_id, topic_id, context_token
     return result
 
 
+@contextmanager
+def model_role_request(runtime, purpose):
+    """Memory processing is structured background work: no reasoning, its own model."""
+    scopes = ["reasoning_disabled_request"]
+    if purpose in MEMORY_MODEL_PURPOSES:
+        scopes.append("memory_model_request")
+    with ExitStack() as stack:
+        for name in scopes:
+            scope = getattr(runtime, name, None)
+            if callable(scope):
+                stack.enter_context(scope())
+        yield
+
+
 class MemoryWorker:
     def __init__(self, store, runtime, worker_id: str | None = None, *, response_journal=None,
                  personal_graph_factory=None, personal_memory_factory=None,
                  unified_memory_factory=None):
         self.store, self.runtime = store, runtime
         self.worker_id = worker_id or "memory-" + uuid.uuid4().hex
-        self.response_journal = response_journal if response_journal is not None else MemoryResponseJournal(
-            default_journal_path(), database_identity=database_fingerprint(getattr(store, "dsn", None)))
+        if response_journal is None:
+            path = getattr(getattr(runtime, "settings", None), "memory_response_journal_path", None)
+            response_journal = MemoryResponseJournal(path if path is not None else default_journal_path(),
+                database_identity=database_fingerprint(getattr(store, "dsn", None)))
+        self.response_journal = response_journal
         self.calls: list[dict] = []
         self._active_job: dict | None = None
         self.personal_graph_factory = personal_graph_factory
         self.personal_memory_factory = personal_memory_factory
         self.unified_memory_factory = unified_memory_factory
         self._personal_memory_provider = None
+
+    def _job_publication(self):
+        job = self._active_job or {}
+        return memory_publication(self.store, job.get("learner_id"), job.get("memory_erase_epoch"))
 
     def _call(self, prompt_messages: list[dict], purpose: str, schema: dict | None) -> str:
         # Unlike conversation bounding, writer inputs may never be silently cut.
@@ -344,16 +375,18 @@ class MemoryWorker:
                 if not self.store.heartbeat_memory_job(job_id, self.worker_id,
                                                        lease_seconds=configured_job_lease_seconds(self.runtime)):
                     raise ValueError("memory_job_lease_expired")
-            call_id = self.response_journal.prepare(
-                job_id=str((self._active_job or {}).get("job_id") or "unbound"),
-                worker_id=self.worker_id, purpose=purpose, call_index=len(self.calls))
-            event["response_journal_id"] = call_id
-            if self._active_job and hasattr(self.store, "start_memory_job_call"):
-                self.store.start_memory_job_call(job_id, self.worker_id)
+            with self._job_publication():
+                call_id = self.response_journal.prepare(
+                    job_id=str((self._active_job or {}).get("job_id") or "unbound"),
+                    worker_id=self.worker_id, purpose=purpose, call_index=len(self.calls))
+                event["response_journal_id"] = call_id
+                if self._active_job and hasattr(self.store, "start_memory_job_call"):
+                    self.store.start_memory_job_call(job_id, self.worker_id)
             try:
                 request_scope = getattr(self.runtime, "approved_memory_request", None)
                 personal = (self._active_job or {}).get("method") == "personal_memory"
-                with request_scope() if personal and callable(request_scope) else nullcontext():
+                with request_scope() if personal and callable(request_scope) else nullcontext(), \
+                        model_role_request(self.runtime, purpose):
                     response = self.runtime.chat(prompt_messages, response_format=schema,
                                                  max_output_tokens=max_output_tokens, truncate_history=False)
             except Exception as exc:
@@ -363,6 +396,7 @@ class MemoryWorker:
                 raise
             else:
                 # Commit locally before parsing or any PostgreSQL completion.
+                # Erase removes the parent call, so a late outcome cannot recreate it.
                 self.response_journal.record(call_id, outcome="returned", raw_response=response,
                                              elapsed_seconds=time.perf_counter() - started)
             text = response.get("message", {}).get("content")
@@ -595,16 +629,23 @@ class MemoryWorker:
                         raise ValueError("session_process payload requires learning_session_id")
                     result = service.process_session(learner_id, actor_id, session_id,
                         request_id=str(payload.get("client_request_id") or job["job_id"]))
+                    if (result or {}).get("reason") == "erased_during_processing":
+                        raise MemoryErasedDuringProcessing()
+                    if callable(getattr(self.store, "conversation_chunk_snapshot", None)):
+                        result = dict(result or {})
+                        result["recall_prewarm"] = self._prewarm_session_recall(job, session_id)
                 else:
                     raise ValueError("unsupported unified job kind")
                 result = dict(result or {})
                 result["calls"] = self.calls
                 self.store.finish_memory_job(job["job_id"], result=result, worker_id=self.worker_id)
-        except (OperationalError, InterfaceError, ResponseJournalError):
+        except (OperationalError, InterfaceError, ResponseJournalError, MemoryErasedDuringProcessing):
             # Neither a lost DB acknowledgement nor a journal failure permits
             # a second finish or generation.
             raise
         except Exception as exc:
+            with self._job_publication():
+                pass
             try:
                 self.store.finish_memory_job(job["job_id"], error={"type": type(exc).__name__,
                     "message": str(exc), "calls": self.calls}, worker_id=self.worker_id,
@@ -616,6 +657,32 @@ class MemoryWorker:
                              "could be recorded; keeping the requeued job", job["job_id"])
         return self.store.get_memory_job(job["job_id"])
 
+    def _prewarm_session_recall(self, job: dict, session_id: str) -> dict:
+        from .unified_memory_recall import prewarm_conversation_session
+
+        def refresh_lease():
+            if not self.store.heartbeat_memory_job(job["job_id"], self.worker_id,
+                    lease_seconds=configured_job_lease_seconds(self.runtime)):
+                raise RuntimeError("memory job lease expired during recall prewarm")
+
+        owns_live_lease = getattr(self.store, "owns_live_memory_job", None)
+
+        def check_lease(cursor):
+            if callable(owns_live_lease) and not owns_live_lease(
+                    cursor, job["job_id"], self.worker_id, job.get("started_at")):
+                raise RuntimeError("memory job lease expired during recall prewarm")
+
+        try:
+            return prewarm_conversation_session(self.store, self.runtime, job["learner_id"],
+                session_id, before_embed=refresh_lease, check_lease=check_lease,
+                memory_epoch=job.get("memory_erase_epoch"))
+        except MemoryErasedDuringProcessing:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+            _log.warning("Recall prewarm failed for session %s (%s)", session_id, error_type)
+            return {"status": "warning", "error_type": error_type}
+
     def _run_lesson_generation(self, service, job: dict, payload: dict,
                                learner_id: str, actor_id: str) -> dict:
         from local_app.lesson_agent.generation import generate_lesson
@@ -623,7 +690,9 @@ class MemoryWorker:
         topic_id = str(job.get("topic_id") or payload.get("topic_id") or "general")
         minutes = int(payload.get("minutes") or 20)
         request_id = str(payload.get("client_request_id") or job["job_id"])
-        fast = service.fast_memory(learner_id, actor_id) if callable(getattr(service, "fast_memory", None)) else None
+        memory_enabled = bool(getattr(getattr(self.runtime, "settings", None), "personal_memory_enabled", True))
+        fast = (service.fast_memory(learner_id, actor_id)
+                if memory_enabled and callable(getattr(service, "fast_memory", None)) else None)
         card = self.store.get_card(learner_id) or {}
         goal = (card.get("rag_context") or {}).get("current_goal") or {}
         catalog_title = None
@@ -632,15 +701,13 @@ class MemoryWorker:
         topic_title = str(payload.get("topic_title") or catalog_title or topic_id)
         profile = {"grade": card.get("grade"), "language": card.get("language"),
                    "preferred_subject": topic_title}
-        if not isinstance(fast, dict):
+        if memory_enabled and not isinstance(fast, dict):
             # Legacy card projection only when the facade has no fast memory:
             # with the facade present its effective records are authoritative
             # and an empty field must not be refilled from the card.
             profile["interests"] = card.get("interests") or []
             profile["learning_goal"] = goal.get("goal")
-        previous_lesson = None
-        if getattr(getattr(self.runtime, "settings", None), "personal_memory_enabled", True):
-            previous_lesson = service.previous_lesson_context(learner_id, actor_id)
+        previous_lesson = service.previous_lesson_context(learner_id, actor_id) if memory_enabled else None
         outcome = generate_lesson(self._call, profile=profile, topic_id=topic_id,
                                   topic=topic_title, minutes=minutes, fast_memory=fast,
                                   previous_lesson=previous_lesson)
@@ -649,10 +716,11 @@ class MemoryWorker:
             raise ValueError("lesson failed validation after "
                              f"{validation['attempts']} attempts: " + "; ".join(validation["problems"]))
         lesson_text = outcome["lesson_text"]
-        saved = service.save_lesson(learner_id, actor_id, topic_id=topic_id, minutes=minutes,
-            lesson_text=lesson_text, answers_text=answers_section(lesson_text) or "",
-            validation=validation, request_id=request_id,
-            memory_revision=(fast or {}).get("revision"))
+        with self._job_publication():
+            saved = service.save_lesson(learner_id, actor_id, topic_id=topic_id, minutes=minutes,
+                lesson_text=lesson_text, answers_text=answers_section(lesson_text) or "",
+                validation=validation, request_id=request_id,
+                memory_revision=(fast or {}).get("revision"))
         return {"lesson_id": saved.get("lesson_id"), "lesson_revision": saved.get("revision"),
                 "lesson_status": saved.get("status"), "topic_id": topic_id, "minutes": minutes,
                 "validation": validation, "memory_revision": (fast or {}).get("revision"),
@@ -661,53 +729,47 @@ class MemoryWorker:
 
     @staticmethod
     def _stale_retryable(job: dict | None) -> bool:
-        """A finished background local job that failed only because the learner's revisions moved meanwhile.
-
-        Round-2: unified ``session_process`` jobs are included — the enqueue-time
-        revision guard in ``finish_memory_job`` legitimately trips when the
-        learner's sources moved between enqueue and processing (for example the
-        completion of another session), while the facade's own fingerprint and
-        claim checks decide actual processing freshness. The retry carries a
-        fresh facade request id, so the failed run stays inspectable and the
-        fresh fingerprint is processed honestly.
-        """
+        """A local background job failed because the learner's revisions moved."""
         return bool(job and job.get("status") == "failed" and job.get("kind") in {"memory_update", "next_step", "session_process"}
                     and job.get("provider") == "local"
                     and any(marker in str(job.get("error") or "") for marker in STALE_RETRY_MARKERS)
                     and int((job.get("payload") or {}).get("stale_retry", 0)) < STALE_RETRY_LIMIT)
 
-    def run_once(self) -> dict | None:
-        """Run one claimed job; if it failed as stale_revision, retry it as explicit new jobs (at most twice).
+    def _enqueue_stale_retry(self, finished: dict | None) -> dict | None:
+        if not self._stale_retryable(finished):
+            return None
+        retry_payload = {**(finished.get("payload") or {}),
+                         "stale_retry": int((finished.get("payload") or {}).get("stale_retry", 0)) + 1,
+                         "retry_of": str(finished["id"])}
+        if finished.get("kind") == "session_process":
+            base_request = str(retry_payload.get("client_request_id") or "on-complete")
+            retry_payload["client_request_id"] = f"{base_request}:retry{retry_payload['stale_retry']}"
+        try:
+            return self.store.enqueue_memory_job(
+                finished["learner_id"], finished.get("topic_id"), finished["kind"],
+                payload=retry_payload,
+                actor_id=finished.get("actor_id") or "system", method=finished.get("method") or "tail",
+                idempotency_key=f"stale-retry:{finished['id']}", provider=finished.get("provider") or "local")
+        except MemoryQueueFullError:
+            _log.warning("stale-retry of memory job %s was not enqueued: the memory queue is full; "
+                         "the job stays failed", finished["id"])
+            return None
+        except (MemoryErasedDuringProcessing, KeyError):
+            return None
 
-        Direct chat messages are persisted, so a message sent while a job generates changes the source revision and
-        used to fail that job. Each retry is its own job row with its own recorded calls (no hidden repeated model
-        request inside one job). Unified session processing retries get a fresh facade request id because the
-        learner's fingerprint has legitimately moved. Only the retry itself is followed; if another job is claimed
-        first, the retry stays queued for the worker's next cycle.
+    def run_once(self) -> dict | None:
+        """Run a job and follow its bounded stale retries while they are next in the queue.
+
+        If another job runs first, enqueue its stale retry as well and let the next
+        worker cycle continue in queue order.
         """
         finished = self._run_once_single()
-        while self._stale_retryable(finished):
-            retry_payload = {**(finished.get("payload") or {}),
-                             "stale_retry": int((finished.get("payload") or {}).get("stale_retry", 0)) + 1,
-                             "retry_of": str(finished["id"])}
-            if finished.get("kind") == "session_process":
-                base_request = str(retry_payload.get("client_request_id") or "on-complete")
-                retry_payload["client_request_id"] = f"{base_request}:retry{retry_payload['stale_retry']}"
-            try:
-                retry = self.store.enqueue_memory_job(
-                    finished["learner_id"], finished.get("topic_id"), finished["kind"],
-                    payload=retry_payload,
-                    actor_id=finished.get("actor_id") or "system", method=finished.get("method") or "tail",
-                    idempotency_key=f"stale-retry:{finished['id']}", provider=finished.get("provider") or "local")
-            except MemoryQueueFullError:
-                # A full queue must not kill the worker or lose the failed job.
-                # The failed row stays failed; the teacher's next request creates
-                # a fresh job against the updated revisions.
-                _log.warning("stale-retry of memory job %s was not enqueued: the memory queue is full; "
-                             "the job stays failed", finished["id"])
-                break
+        while (retry := self._enqueue_stale_retry(finished)) is not None:
             again = self._run_once_single()
-            if again is None or str(again.get("id")) != str(retry.get("id")):
+            if again is None:
+                break
+            if str(again.get("id")) != str(retry.get("id")):
+                self._enqueue_stale_retry(again)
                 break
             finished = again
         return finished
@@ -720,6 +782,29 @@ class MemoryWorker:
         self.calls = []
         self._active_job = job
         self._personal_memory_provider = None
+        try:
+            try:
+                with self._job_publication():
+                    pass
+                result = self._run_claimed_job(job)
+                with self._job_publication():
+                    return result
+            except (KeyError, ResponseJournalError):
+                with self._job_publication():
+                    raise
+        except MemoryErasedDuringProcessing:
+            self.calls = []
+            return {**cancelled_by_erase(), "id": job["job_id"], "job_id": job["job_id"], "kind": job["kind"]}
+        finally:
+            self._active_job = None
+
+    def _run_claimed_job(self, job):
+        if (job.get("kind") in DERIVED_JOB_KINDS
+                and not getattr(getattr(self.runtime, "settings", None), "personal_memory_enabled", True)):
+            # Queued before the switch was turned off: no source read, no model call.
+            self.store.finish_memory_job(job["job_id"], error={"type": "ValueError",
+                "message": "personal_memory_disabled", "calls": []}, worker_id=self.worker_id)
+            return self.store.get_memory_job(job["job_id"])
         if job.get("kind") in UNIFIED_JOB_KINDS:
             return self._run_unified_job(job)
         try:
@@ -779,12 +864,14 @@ class MemoryWorker:
                     self._personal_memory_provider.validate_state_identity(state)
                 self.store.finish_memory_job(job["job_id"], result=result, memory_state=state,
                     next_step=action, context=context, worker_id=self.worker_id, approved=False)
-        except (OperationalError, InterfaceError, ResponseJournalError):
+        except (OperationalError, InterfaceError, ResponseJournalError, MemoryErasedDuringProcessing):
             # Neither a lost DB acknowledgement nor a journal failure permits
             # a second finish or generation. Persisted lease/call markers keep
             # their conservative recovery semantics.
             raise
         except Exception as exc:
+            with self._job_publication():
+                pass
             # Preserve failed/truncated responses and diagnostics. No repair,
             # citation deduplication or hidden repeated model request occurs.
             try:
@@ -803,14 +890,23 @@ class MemoryWorker:
         return self.store.get_memory_job(job["job_id"])
 
 
+DEFAULT_CHAT_MEMORY_METHODS = frozenset({"tail", "personal_memory"})
+
+
 def approved_chat_memory(snapshot: dict, topic_id: str | None = None) -> dict:
-    versions = [row for row in snapshot.get("versions", []) if row.get("approved")
-                and (row.get("method") or (row.get("state") or {}).get("method")) == "tail"
-                and (not topic_id or row.get("topic_id") == topic_id)]
+    versions = []
+    for row in snapshot.get("versions", []):
+        if not row.get("approved"):
+            continue
+        state = row.get("state")
+        method = row.get("method") or (state.get("method") if isinstance(state, dict) else None)
+        if method in DEFAULT_CHAT_MEMORY_METHODS and (not topic_id or row.get("topic_id") == topic_id):
+            versions.append((row, method))
     if not versions:
         return {"text": "", "sources": [], "stale": False, "version_id": None}
-    version = versions[0]
-    context = deepcopy(version.get("context") or {})
+    version, method = versions[0]
+    raw_context = version.get("context")
+    context = deepcopy(raw_context) if isinstance(raw_context, dict) else {}
     # A normal new attempt may make memory stale while still useful. An explicit
     # correction must not leave a withdrawn assertion in the answer meanwhile.
     visible = set(context.get("evidence_ids") or []) | {
@@ -833,6 +929,8 @@ def approved_chat_memory(snapshot: dict, topic_id: str | None = None) -> dict:
         return {"text": "", "sources": [], "evidence_ids": [], "stale": True,
                 "version_id": None, "topic_id": version.get("topic_id"),
                 "withheld_reason": "source_correction_requires_review"}
-    context.update(version_id=version.get("version_id"), topic_id=version.get("topic_id"),
+    context.setdefault("method", method)
+    context.update(version_id=version.get("version_id") or version.get("id"),
+                   topic_id=version.get("topic_id"),
                    stale=bool(version.get("stale")) or version.get("base_revision") != snapshot.get("revision"))
     return context

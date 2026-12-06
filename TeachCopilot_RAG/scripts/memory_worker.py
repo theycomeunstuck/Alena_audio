@@ -1,6 +1,7 @@
 """Run the durable memory queue, or process a finite package with --max-jobs."""
 from __future__ import annotations
 import argparse
+import logging
 from pathlib import Path
 import sys
 import time
@@ -13,7 +14,7 @@ if str(ROOT) not in sys.path:
 from local_app.config import Settings
 from local_app.memory_service import MemoryWorker
 from local_app.memory_response_journal import MemoryResponseJournal, ResponseJournalError, database_fingerprint
-from local_app.runtime import OllamaRuntime
+from local_app.runtime import OllamaRuntime, warn_if_models_missing
 from local_app.store import Store
 
 
@@ -28,10 +29,12 @@ def main():
     try:
         journal = MemoryResponseJournal(settings.memory_response_journal_path,
                                          database_identity=database_fingerprint(settings.database_url))
-        worker = MemoryWorker(Store(settings.database_url), OllamaRuntime(settings), response_journal=journal)
+        runtime = OllamaRuntime(settings)
+        worker = MemoryWorker(Store(settings.database_url), runtime, response_journal=journal)
     except ResponseJournalError:
         print("Worker response journal unavailable; worker stopped without replay.", file=sys.stderr, flush=True)
         return 1
+    warn_if_models_missing(runtime, logging.getLogger("teachcopilot"))
     processed = 0
     retry_seconds = args.idle_seconds
     database_unavailable = False

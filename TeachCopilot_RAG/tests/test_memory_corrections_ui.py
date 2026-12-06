@@ -1,5 +1,6 @@
 """Teacher correction forms preserve source text and idempotent request identity."""
 import copy
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import pytest
@@ -8,8 +9,15 @@ from tests.test_ui_acceptance import _login, expect, ui_server
 
 
 TOPIC = "math.g4.fractions.numerator_denominator"
-PATH = "/learners/demo-nika-04/memory/sources/source-student/corrections"
+MEMORY_PATH = "/learners/demo-nika-04/memory"
+PATH = f"{MEMORY_PATH}/sources/source-student/corrections"
 SOURCE_TEXT = '<img src=x onerror="window.__correction_xss=1"> ну хз'
+
+
+def _is_memory_view(url, topic=None):
+    parts = urlsplit(url)
+    return (parts.path == MEMORY_PATH
+            and parse_qs(parts.query, keep_blank_values=True).get("topic_id", [None]) == [topic])
 
 
 def _memory_payload(**changes):
@@ -29,8 +37,8 @@ def _open_teacher(page, ui_server):
     _login(page, ui_server.base_url, "teacher.ui@example.test")
     page.locator('.learner-item[data-id="demo-nika-04"]').click()
     expect(page.locator("#memory-status")).to_contain_text("Версия профиля 7")
-    with page.expect_response(lambda response: "/demo-nika-04/memory?topic_id=" in response.url):
-        page.get_by_label("Тема", exact=True).select_option(TOPIC)
+    with page.expect_response(lambda response: _is_memory_view(response.url, TOPIC)):
+        page.locator("#topic-select").select_option(TOPIC)
     expect(page.locator("#memory-status")).to_contain_text("Версия профиля 7")
     page.locator("#memory-history .memory-sources summary").click()
     return page.locator("#memory-history .memory-source").first
@@ -44,11 +52,11 @@ def _edit(row, text):
 
 
 def _roundtrip_topic(page):
-    with page.expect_response(lambda response: response.url.endswith("/demo-nika-04/memory")):
-        page.get_by_label("Тема", exact=True).select_option("")
+    with page.expect_response(lambda response: _is_memory_view(response.url)):
+        page.locator("#topic-select").select_option("")
     expect(page.locator("#memory-status")).to_contain_text("Версия профиля 7")
-    with page.expect_response(lambda response: "/demo-nika-04/memory?topic_id=" in response.url):
-        page.get_by_label("Тема", exact=True).select_option(TOPIC)
+    with page.expect_response(lambda response: _is_memory_view(response.url, TOPIC)):
+        page.locator("#topic-select").select_option(TOPIC)
     expect(page.locator("#memory-status")).to_contain_text("Версия профиля 7")
     page.locator("#memory-history .memory-sources summary").click()
 
@@ -219,18 +227,18 @@ def test_delayed_correction_does_not_refresh_a_different_topic(chromium, ui_serv
     page.route("**/memory/sources/*/corrections", lambda route: pending.append(route))
     try:
         row = _open_teacher(page, ui_server)
-        expect(page.get_by_label("Тема", exact=True)).to_have_value(TOPIC)
+        expect(page.locator("#topic-select")).to_have_value(TOPIC)
         _, button = _edit(row, "Сохранить уточнение прошлого источника.")
         with page.expect_request(lambda request: request.url.endswith(PATH)):
             button.click()
-        with page.expect_response(lambda response: response.url.endswith("/demo-nika-04/memory")):
-            page.get_by_label("Тема", exact=True).select_option("")
+        with page.expect_response(lambda response: _is_memory_view(response.url)):
+            page.locator("#topic-select").select_option("")
         expect(page.locator("#memory-status")).to_contain_text("Версия профиля 7")
         before = len(reads)
         with page.expect_response(lambda response: response.url.endswith(PATH)) as response:
             pending[0].fulfill(status=202, json={"source": {"source_id": "fix-old-topic"}, "job_id": "job"})
         response.value.finished()
-        expect(page.get_by_label("Тема", exact=True)).to_have_value("")
+        expect(page.locator("#topic-select")).to_have_value("")
         expect(page.locator("#memory-status")).not_to_contain_text("Исправление сохранено.")
         assert len(reads) == before
     finally:
@@ -403,8 +411,8 @@ def test_delayed_update_check_does_not_replace_reopened_learner_or_draft(chromiu
         expect(page.locator("#memory-history .memory-source")).to_have_count(0)
         expect(page.get_by_role("button", name="Проверить обновление памяти", exact=True)).to_have_count(0)
         page.locator('.learner-item[data-id="demo-nika-04"]').click()
-        with page.expect_response(lambda response: "/demo-nika-04/memory?topic_id=" in response.url):
-            page.get_by_label("Тема", exact=True).select_option(TOPIC)
+        with page.expect_response(lambda response: _is_memory_view(response.url, TOPIC)):
+            page.locator("#topic-select").select_option(TOPIC)
         expect(page.locator("#memory-status")).to_contain_text("Версия профиля 7")
         expect(page.get_by_role("button", name="Проверить обновление памяти", exact=True)).to_be_enabled()
         page.locator("#memory-history .memory-sources summary").click()
@@ -494,7 +502,7 @@ def test_topic_roundtrip_rejects_previous_memory_view_response_without_losing_ne
                     check.click()
         else:
             hold_next_memory.append(True)
-            with page.expect_request(lambda request: "/demo-nika-04/memory?topic_id=" in request.url):
+            with page.expect_request(lambda request: _is_memory_view(request.url, TOPIC)):
                 page.locator("#refresh-memory").click()
         assert len(pending) == 1
         _roundtrip_topic(page)

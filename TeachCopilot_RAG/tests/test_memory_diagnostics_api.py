@@ -119,7 +119,7 @@ def test_teacher_index_reports_flags_and_readonly_registry_status(diagnostics_cl
     flags = data["flags"]
     assert flags["personal_memory_enabled"] is True
     assert flags["retrieval_mode"] == "hybrid"
-    assert flags["memory_graph_channel"] is True
+    assert flags["memory_graph_channel"] is False
     assert flags["experimental_personal_graph_enabled"] is False
     assert flags["context_tokens"] == 16384
     assert flags["models"] == {"chat": "gemma4:12b", "embedding": "bge-m3"}

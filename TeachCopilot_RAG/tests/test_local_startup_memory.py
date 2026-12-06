@@ -77,7 +77,8 @@ function Start-Process {
 $taskFailed = $false
 try { & $Launcher -ApiPort 8773 }
 catch { $taskFailed = $true }
-Write-Output ('TEST_RESULT=' + (@{ failed=$taskFailed; events=@($global:TestEvents) } | ConvertTo-Json -Compress))
+Write-Output ('TEST_RESULT=' + (@{ failed=$taskFailed; events=@($global:TestEvents);
+    context=$env:OLLAMA_CONTEXT_LENGTH } | ConvertTo-Json -Compress))
 """
 
 
@@ -85,13 +86,19 @@ Write-Output ('TEST_RESULT=' + (@{ failed=$taskFailed; events=@($global:TestEven
     ("scenario", "failed", "events"),
     [
         ("success", False, ["database", "migrate", "worker", "api", "kill_owned_worker", "dispose_owned_worker"]),
+        ("custom_context", False,
+         ["database", "migrate", "worker", "api", "kill_owned_worker", "dispose_owned_worker"]),
         ("database_failure", True, ["database"]),
         ("migration_failure", True, ["database", "migrate"]),
         ("worker_failure", True, ["database", "migrate", "worker", "dispose_owned_worker"]),
         ("api_failure", True, ["database", "migrate", "worker", "api", "kill_owned_worker", "dispose_owned_worker"]),
     ],
 )
-def test_launcher_orders_migration_and_cleans_up_only_its_worker(tmp_path, scenario, failed, events):
+def test_launcher_orders_migration_and_cleans_up_only_its_worker(
+        tmp_path, monkeypatch, scenario, failed, events):
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    if scenario == "custom_context":
+        monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "32768")
     harness = tmp_path / "launcher_harness.ps1"
     harness.write_text(HARNESS, encoding="utf-8")
     result = subprocess.run(
@@ -102,4 +109,7 @@ def test_launcher_orders_migration_and_cleans_up_only_its_worker(tmp_path, scena
     reports = [line.removeprefix("TEST_RESULT=") for line in result.stdout.splitlines()
                if line.startswith("TEST_RESULT=")]
     assert len(reports) == 1, result.stdout + result.stderr
-    assert json.loads(reports[0]) == {"failed": failed, "events": events}
+    report = json.loads(reports[0])
+    assert {"failed": report["failed"], "events": report["events"]} == {"failed": failed, "events": events}
+    if "worker" in events:
+        assert report["context"] == ("32768" if scenario == "custom_context" else "16384")

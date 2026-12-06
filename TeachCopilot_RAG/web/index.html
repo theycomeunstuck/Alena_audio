@@ -73,9 +73,16 @@
             </section>
             <section class="history-section" aria-labelledby="history-title"><div class="section-head"><div><span class="section-kicker">Следы обучения</span><h2 id="history-title">Последние наблюдения</h2></div><span id="revision-label" class="revision-label"></span></div><div id="history-list" class="history-list"></div></section>
             <section id="memory-section" class="history-section" aria-labelledby="memory-title" hidden>
-              <div class="section-head"><div><span class="section-kicker">Основания следующего шага</span><h2 id="memory-title">Память занятий</h2></div><button id="refresh-memory" class="help-button" type="button">Обновить</button></div>
+              <div class="section-head"><div><span class="section-kicker">Основания следующего шага</span><h2 id="memory-title">Память занятий</h2></div><div class="memory-heading-actions"><button id="download-learner-history" class="help-button" type="button">Скачать историю (.md)</button><button id="refresh-memory" class="help-button" type="button">Обновить</button></div></div>
               <p id="memory-status" class="review-note" role="status"></p>
               <div id="memory-summaries" class="memory-summaries" aria-label="Сводки завершённых занятий"></div>
+              <section id="lesson-processing-panel" class="memory-summary-card" aria-labelledby="lesson-processing-title" tabindex="-1" hidden>
+                <h3 id="lesson-processing-title">Обработка занятия</h3>
+                <p id="lesson-processing-status" class="review-note" role="status"></p>
+                <pre id="lesson-summary-text" class="lesson-text" aria-label="Итоги занятия"></pre>
+                <div id="lesson-provenance" class="review-note"></div>
+                <div id="lesson-processing-changes" class="memory-changes-list"></div>
+              </section>
               <div id="memory-history" class="memory-history"></div>
             </section>
             <section id="conversation-memory-section" class="history-section" aria-labelledby="conversation-memory-title" hidden>
@@ -145,12 +152,6 @@
               <button id="refresh-memory-changes" class="button secondary wide" type="button">Показать изменения</button>
               <p id="memory-changes-status" class="review-note" role="status" aria-live="polite"></p>
               <div id="memory-changes-list" class="memory-changes-list"></div>
-            </section>
-            <section id="lesson-processing-panel" class="work-form compact-form" aria-labelledby="lesson-processing-title" hidden>
-              <h3 id="lesson-processing-title">Обработка занятия</h3>
-              <p id="lesson-processing-status" class="review-note" role="status"></p>
-              <pre id="lesson-summary-text" class="lesson-text" aria-label="Итоги занятия"></pre>
-              <div id="lesson-provenance" class="review-note"></div>
             </section>
             <div class="divider-label"><span>После занятия</span></div>
             <form id="observation-form" class="work-form compact-form"><label for="observation-topic">Наблюдение по теме</label><select id="observation-topic"><option value="">Сначала выберите ученика</option></select><label for="observation-task">Задание <span class="optional-label">краткое название</span></label><input id="observation-task" type="text" placeholder="Например: сравнить 1/3 и 1/5" required><label for="assessment-pair">Пара сопоставимых проверок <span class="optional-label">необязательно</span></label><input id="assessment-pair" type="text" placeholder="Например: fractions-01" aria-describedby="assessment-pair-hint"><small id="assessment-pair-hint" class="field-hint">Один ID для двух похожих попыток: сначала без подсказки, затем с помощью. Для следующей пары используйте новый ID.</small><label for="observation-difficulty">Сложность задания</label><select id="observation-difficulty"><option value="easy">Доступное</option><option value="medium" selected>Обычное</option><option value="hard">Повышенное</option></select><label class="check-line"><input id="solved" type="checkbox"><span>Решил задание</span></label><label for="support-level">Какая опора понадобилась?</label><select id="support-level"><option value="independent">Без подсказок</option><option value="hint_question">Наводящий вопрос</option><option value="visual">Наглядная опора</option><option value="joint">Решали вместе</option></select><label for="observation-notes">Заметка учителя <span class="optional-label">необязательно</span></label><textarea id="observation-notes" rows="2" placeholder="Что заметили в ходе работы?"></textarea><button id="save-observation" class="button secondary wide" type="submit">Сохранить наблюдение</button></form>

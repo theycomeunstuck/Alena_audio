@@ -24,15 +24,13 @@ GUIDED_STAGE_LABELS = {
 }
 
 _STAGE_MARKER_MAX_LENGTH = 120
-ANSWERS_HEADING = "## Ответы"
 
 
 def student_lesson_content(lesson_text: str) -> str:
     """The student-facing lesson text: the answer section stays teacher-only."""
-    lesson = str(lesson_text or "")
-    if ANSWERS_HEADING not in lesson:
-        return lesson
-    return lesson.split(ANSWERS_HEADING, 1)[0].rstrip()
+    from local_app.unified_memory_store import student_lesson_text
+
+    return student_lesson_text(str(lesson_text or ""))
 
 
 def guided_history(messages: list[dict[str, str]], *, guided_mode: bool = False,

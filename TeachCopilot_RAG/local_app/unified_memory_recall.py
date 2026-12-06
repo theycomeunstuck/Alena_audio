@@ -11,14 +11,18 @@ never widens.
 from __future__ import annotations
 
 import time
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 
 from psycopg2 import Error as DatabaseError
 
+from .memory_epoch import (MemoryErasedDuringProcessing, cancelled_by_erase, capture_epoch, require_epoch)
 from .conversation_retrieval import (
     CHUNK_RECIPE,
     ConversationEmbedder,
     ConversationRetrievalUnavailable,
+    _hash,
     _select_quotes,
     _time_filter,
     chunk_conversation_messages,
@@ -66,13 +70,8 @@ NEAR_DUPLICATE_DELIVERY_CAP = 1
 # previous batch walk excluded already-seen keys on every expansion call, and
 # because the store computes its IDF statistics and both rank channels after
 # that exclusion, each sample scored its rows against a different corpus —
-# the fused order could drift between samples and identical keys were cut in
-# Python afterwards anyway. One call over the fixed snapshot keeps IDF, both
-# rank channels and the fused order computed on exactly the same set, costs
-# one round trip instead of one per batch, and stays bounded: the store caps
-# a scan at 1000 rows and the caller only ever passes the current snapshot's
-# chunk keys, so the scan cannot widen the scope. No query rewriting, no
-# golden cues.
+# the fused order could drift between samples. A single call computes IDF and
+# both ranks on the same authorized index and bounds how many rows are returned.
 SNAPSHOT_SCAN_ROWS = 800
 MAX_CANDIDATE_ROWS = 800
 # Kept for diagnostic compatibility: the recorded name of the search-call
@@ -91,9 +90,9 @@ EXPANSION_MAX_QUERIES = 1
 # A weak-match archive therefore keeps its fused order (no noise-driven
 # scrambling), a strong match cannot be buried by template crowd, and no
 # query rewriting or golden cues are involved. The cost is bounded and
-# measured: only messages of pool chunks are embedded, each once per model
-# identity (persistent text cache, so repeat questions and later runs pay
-# nothing); an outage or failure degrades to the un-reranked order with a
+# measured: recall embeds only uncached messages in the pool. The worker
+# can fill the persistent text cache when a session completes. An embedding
+# outage or failure degrades to the un-reranked order with a
 # visible diagnostic. The floor is an engineering constant like
 # MIN_SEMANTIC_SIMILARITY: provisional, untuned on held-out data, and
 # recorded with every rerank so the calibration stays visible. The recorded
@@ -131,16 +130,6 @@ def _template_trigrams(text):
             for index in range(max(0, len(normalized) - 2))}
 
 
-def _cosine(left, right):
-    import numpy as np
-    a = np.asarray(left, dtype=float)
-    b = np.asarray(right, dtype=float)
-    norm = float(np.linalg.norm(a) * np.linalg.norm(b))
-    if norm == 0.0:
-        return 0.0
-    return float(np.dot(a, b) / norm)
-
-
 def _diversify_near_duplicates(hits, store, learner_id, actor_id,
                                delivered_limit=SEARCH_LIMIT):
     """Admit the top-ranked member of each near-duplicate template group
@@ -154,15 +143,25 @@ def _diversify_near_duplicates(hits, store, learner_id, actor_id,
     numbers (34 vs 96 candies) or a corrected fact are never lost, while truly
     repeated material cannot crowd the depth with its 12th copy.
     """
-    texts = store.conversation_chunk_texts(learner_id, actor_id, CHUNK_RECIPE,
-                                           [hit["chunk_key"] for hit in hits])
-    vectors_raw = store.conversation_chunk_embeddings(learner_id, actor_id, CHUNK_RECIPE,
-                                                      [hit["chunk_key"] for hit in hits])
+    import numpy as np
+
+    if not hits:
+        return [], 0, 0, 0
+    if "embedding_literal" in hits[0]:
+        texts = {hit["chunk_key"]: hit["text"] for hit in hits}
+        vectors_raw = {hit["chunk_key"]: hit["embedding_literal"] for hit in hits}
+    else:
+        keys = [hit["chunk_key"] for hit in hits]
+        texts = store.conversation_chunk_texts(learner_id, actor_id, CHUNK_RECIPE, keys)
+        vectors_raw = store.conversation_chunk_embeddings(learner_id, actor_id, CHUNK_RECIPE, keys)
     vectors = {}
     for key, literal in vectors_raw.items():
         if literal:
             try:
-                vectors[key] = [float(part) for part in str(literal).strip().strip('[]').split(',')]
+                vector = np.fromstring(str(literal).strip().strip("[]"), sep=",")
+                norm = np.linalg.norm(vector)
+                if norm:
+                    vectors[key] = vector / norm
             except (ValueError, TypeError):
                 continue
     groups = []  # {"trigrams": set, "vector": list|None}
@@ -175,13 +174,13 @@ def _diversify_near_duplicates(hits, store, learner_id, actor_id,
         assigned = None
         for index, group in enumerate(groups):
             shared = len(trigrams & group["trigrams"])
-            if shared >= NEAR_DUPLICATE_MIN_SHARED and \
-                    shared / max(1, len(trigrams | group["trigrams"])) >= NEAR_DUPLICATE_JACCARD:
+            union = len(trigrams) + len(group["trigrams"]) - shared
+            if shared >= NEAR_DUPLICATE_MIN_SHARED and shared / union >= NEAR_DUPLICATE_JACCARD:
                 assigned = index
                 break
             group_vector = group["vector"]
-            if vector and group_vector and len(vector) == len(group_vector):
-                if _cosine(vector, group_vector) >= NEAR_DUPLICATE_COSINE:
+            if vector is not None and group_vector is not None and len(vector) == len(group_vector):
+                if np.dot(vector, group_vector) >= NEAR_DUPLICATE_COSINE:
                     assigned = index
                     break
         if assigned is None:
@@ -208,13 +207,22 @@ def _diversify_near_duplicates(hits, store, learner_id, actor_id,
     return kept, len(deferred), len(groups), admitted_count
 
 
-def _embedder(store, runtime, learner_id, actor_id):
+def _embedder(store, runtime, learner_id, actor_id, memory_epoch=None):
     """Reuse the shipped BGE-M3 embedder with its persistent cache contract."""
-    return ConversationEmbedder(store, runtime, learner_id, actor_id)
+    return ConversationEmbedder(store, runtime, learner_id, actor_id, memory_epoch=memory_epoch)
+
+
+def _span_embedder(store, runtime, learner_id, actor_id, memory_epoch=None):
+    return ConversationEmbedder(store, runtime, learner_id, actor_id,
+                                document_recipe="own-message-span-v1", memory_epoch=memory_epoch)
+
+
+def _span_message_text(message):
+    return str(message.get("correction_text") or message.get("text") or "")
 
 
 def _rerank_pool_by_message_similarity(pool, query_vector, store, learner_id, actor_id,
-                                       embedder, message_by_id):
+                                       embedder, message_by_id, memory_epoch=None):
     """Bounded message-level promotion inside the retrieved pool.
 
     Every pool chunk is scored by its best single-message cosine to the
@@ -243,7 +251,7 @@ def _rerank_pool_by_message_similarity(pool, query_vector, store, learner_id, ac
                 message = message_by_id.get(source_id)
                 if not message:
                     continue
-                text = str(message.get("text") or "")
+                text = _span_message_text(message)
                 if not text.strip() or source_id in text_by_key:
                     continue
                 text_by_key[source_id] = text
@@ -255,13 +263,8 @@ def _rerank_pool_by_message_similarity(pool, query_vector, store, learner_id, ac
         if len(candidate_texts) > SPAN_RERANK_MAX_MESSAGES:
             diagnostics["messages_truncated"] = len(candidate_texts) - SPAN_RERANK_MAX_MESSAGES
             candidate_texts = candidate_texts[:SPAN_RERANK_MAX_MESSAGES]
-        # A distinct cache identity family (message-level, not chunk-transcript
-        # level) so the two vector kinds never share cache entries.
-        from .personal_graph_retrieval import SourceEmbeddingCache
-        span_embedder = ConversationEmbedder(store, embedder.runtime, learner_id, actor_id,
-                                             document_recipe="own-message-span-v1")
-        cache = (SourceEmbeddingCache(store.dsn, learner_id, span_embedder.cache_identity)
-                 if getattr(store, "dsn", None) else None)
+        span_embedder = _span_embedder(store, embedder.runtime, learner_id, actor_id, memory_epoch)
+        cache = span_embedder.cache
         if cache is not None:
             vectors = cache.embed_many(candidate_texts, span_embedder.embed_many)
             diagnostics["cache"] = "persistent"
@@ -269,11 +272,17 @@ def _rerank_pool_by_message_similarity(pool, query_vector, store, learner_id, ac
             vectors = span_embedder.source_vectors(candidate_texts)
             diagnostics["cache"] = "memo"
         diagnostics["messages_embedded"] = len(candidate_texts)
-        vector_by_text = {text: vector for text, vector in zip(candidate_texts, vectors)
-                          if vector is not None}
-        if not vector_by_text:
+        import numpy as np
+
+        candidates = [(text, vector) for text, vector in zip(candidate_texts, vectors)
+                      if vector is not None]
+        if not candidates:
             diagnostics["reason"] = "no_message_vectors"
             return pool, diagnostics
+        texts, valid_vectors = zip(*candidates)
+        matrix = np.asarray(valid_vectors, dtype=float)
+        similarities = (matrix @ query_vector) / np.linalg.norm(matrix, axis=1)
+        similarity_by_text = dict(zip(texts, similarities))
         # Best message cosine per chunk (same normalization as the shipped
         # retrieval: unit vectors, plain dot product).
         best_by_chunk = []
@@ -281,11 +290,9 @@ def _rerank_pool_by_message_similarity(pool, query_vector, store, learner_id, ac
             best = None
             for span in hit.get("spans") or []:
                 text = text_by_key.get(span.get("source_id"))
-                vector = vector_by_text.get(text)
-                if vector is None:
+                similarity = similarity_by_text.get(text)
+                if similarity is None:
                     continue
-                similarity = float(sum(left * right for left, right
-                                       in zip(query_vector, unit_vector(vector))))
                 if best is None or similarity > best:
                     best = similarity
             best_by_chunk.append(best)
@@ -323,6 +330,119 @@ def _rerank_pool_by_message_similarity(pool, query_vector, store, learner_id, ac
         return pool, diagnostics
 
 
+def _session_key(message):
+    return str(message.get("learning_session_id") or "standalone:" + message["source_id"])
+
+
+def _session_fingerprint(messages):
+    # Hash only the inputs that determine chunk text, spans or search bounds.
+    return _hash([(row["source_id"], row.get("source_order"), row["role"], row["text"],
+                   _iso(row.get("activity_day")), row.get("paired_source_id") or row.get("pair_source_id"),
+                   row.get("superseded_by"), row.get("correction_text")) for row in messages])
+
+
+def _build_chunks(messages, learner_id, actor_id):
+    chunks = chunk_conversation_messages(messages, learner_id, actor_id)
+    by_id = {message["source_id"]: message for message in messages}
+    for index, chunk in enumerate(chunks):
+        orders = [by_id[source_id].get("source_order", 0) for source_id in chunk["source_ids"]]
+        chunk.update(chunk_index=index, first_source_order=min(orders), last_source_order=max(orders))
+        if not any(by_id[source_id].get("correction_text") for source_id in chunk["source_ids"]):
+            continue
+        # Index the corrected value in place. Source offsets still point at
+        # the literal original and the quote packs its reviewed correction.
+        original_text, parts, previous, shift = chunk["text"], [], 0, 0
+        for span in chunk["spans"]:
+            start, end = span["chunk_start"], span["chunk_end"]
+            correction = by_id[span["source_id"]].get("correction_text")
+            span["chunk_start"] += shift
+            if correction:
+                parts.extend((original_text[previous:start], correction))
+                previous = end
+                shift += len(correction) - (end - start)
+            span["chunk_end"] += shift
+        parts.append(original_text[previous:])
+        chunk["text"] = "".join(parts)
+        chunk["chunk_id"] = _hash((chunk["chunk_id"], chunk["text"]))
+    return chunks
+
+
+def prewarm_conversation_session(store, runtime, learner_id, session_id, *, before_embed=None,
+                                 check_lease=None, memory_epoch=None):
+    """Prepare the owner's recall vectors, then publish the unchanged session atomically."""
+    if memory_epoch is None:
+        memory_epoch = capture_epoch(store, learner_id)
+    session = store.get_learning_session(session_id, learner_id)
+    if not session or session["status"] != "completed":
+        return {"status": "skipped", "reason": "session_not_completed"}
+    session_id, actor_id = str(session["id"]), str(session["actor_id"])
+
+    def read_session():
+        return read_own_messages(store, learner_id, actor_id, include_corrections=True,
+                                 learning_session_id=session_id)
+
+    messages = read_session()
+    if not messages:
+        return {"status": "skipped", "reason": "no_messages"}
+    fingerprint = _session_fingerprint(messages)
+    chunks = _build_chunks(messages, learner_id, actor_id)
+    embedder = _embedder(store, runtime, learner_id, actor_id)
+    span_embedder = _span_embedder(store, runtime, learner_id, actor_id)
+    staged = []
+
+    def prepare(model, texts):
+        def embed(batch):
+            if before_embed is not None:
+                before_embed()
+            return model.embed_many(batch)
+
+        vectors = model.cache.embed_many(texts, embed,
+            save_batch=lambda batch: staged.append((model.cache, batch)))
+        model.check()
+        return vectors
+
+    # Keep model calls outside the archive lock. Recheck the authorized inputs
+    # under that lock before publishing, including when a session was erased.
+    vectors = prepare(embedder, [chunk["text"] for chunk in chunks])
+    texts = [text for message in messages if (text := _span_message_text(message)).strip()]
+    prepare(span_embedder, texts)
+    embedder.check()
+    embeddings = [(chunk["chunk_id"], unit_vector(vector)) for chunk, vector in zip(chunks, vectors)]
+    with store.conversation_chunk_snapshot(learner_id, actor_id, CHUNK_RECIPE) as cursor:
+        require_epoch(cursor, learner_id, memory_epoch)
+        if check_lease is not None:
+            check_lease(cursor)
+        if _session_fingerprint(read_session()) != fingerprint:
+            raise RuntimeError("completed session changed during recall prewarm")
+        store.sync_conversation_chunk_sessions(
+            learner_id, actor_id, CHUNK_RECIPE, {session_id: fingerprint},
+            lambda _key: chunks, cursor=cursor, prune_missing=False)
+        if embeddings:
+            store.store_conversation_chunk_embeddings(
+                learner_id, actor_id, CHUNK_RECIPE, embedder.identity, embeddings, cursor=cursor)
+        for cache, batch in staged:
+            cache.store_batch(cursor, batch)
+        store.prune_legacy_conversation_chunks(cursor, learner_id, actor_id, CHUNK_RECIPE)
+        if check_lease is not None:
+            check_lease(cursor)
+    return {"status": "ready", "chunks": len(chunks), "messages": len(texts)}
+
+
+@contextmanager
+def _embedding_attempt(cursor):
+    if cursor is not None:
+        cursor.execute("SAVEPOINT recall_embeddings")
+    try:
+        yield
+    except DatabaseError:
+        if cursor is not None:
+            cursor.execute("ROLLBACK TO SAVEPOINT recall_embeddings")
+        raise
+    finally:
+        if cursor is not None:
+            cursor.execute("RELEASE SAVEPOINT recall_embeddings")
+
+
 def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, session_id=None,
                             budget_bytes=4000, time_filter=None, student_audience=False,
                             exclude_source_id=None):
@@ -330,13 +450,42 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
         raise ValueError("recall query is required")
     if type(budget_bytes) is not int or budget_bytes < 0:
         raise ValueError("budget_bytes must be a nonnegative integer")
+    if exclude_source_id is not None and (not isinstance(exclude_source_id, str) or not exclude_source_id):
+        raise ValueError("excluded source ID must be nonempty")
     if session_id is not None:
         session = store.get_learning_session(session_id, learner_id)
         if session is None:
             raise LookupError(session_id)
 
-    messages = read_own_messages(store, learner_id, actor_id,
-                                 exclude_source_id=exclude_source_id)
+    snapshot = getattr(store, "conversation_chunk_snapshot", None)
+    context = snapshot(learner_id, actor_id, CHUNK_RECIPE) if snapshot else nullcontext()
+    try:
+        with context as cursor:
+            epoch = capture_epoch(store, learner_id)
+            try:
+                result = _recall(store, runtime, learner_id, actor_id, query, session_id,
+                                 budget_bytes, time_filter, student_audience, exclude_source_id, cursor, epoch)
+            except KeyError:
+                if cursor is not None:
+                    require_epoch(cursor, learner_id, epoch)
+                raise
+            if cursor is not None:
+                require_epoch(cursor, learner_id, epoch)
+            return result
+    except MemoryErasedDuringProcessing:
+        return {**cancelled_by_erase(), "method": "conversation_retrieval", "text": "", "system_text": "",
+                "sources": [], "source_ids": [], "evidence_ids": [], "context_documents": [],
+                "diagnostics": {"reason": "erased_during_processing"}}
+
+
+def _recall(store, runtime, learner_id, actor_id, query, session_id, budget_bytes,
+            time_filter, student_audience, exclude_source_id, cursor, memory_epoch):
+    archive = read_own_messages(store, learner_id, actor_id, include_corrections=True,
+                                exclude_source_id=exclude_source_id if cursor is None else None)
+    messages = archive
+    if cursor is not None and exclude_source_id is not None:
+        messages = [row for row in archive if exclude_source_id not in
+                    (row["source_id"], row.get("pair_source_id"), row.get("paired_source_id"))]
     temporal = _time_filter(query, store, actor_id, time_filter, learner_id=learner_id)
     filtered = [message for message in messages if (
         not (temporal.get("from") or temporal.get("through")) or message.get("activity_day") is not None
@@ -361,6 +510,17 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
     result["eligible_source_ids"] = [message["source_id"] for message in filtered]
     if fallback_widened:
         result["diagnostics"]["time_filter_fallback"] = True
+    sessions = defaultdict(list)
+    if cursor is not None and budget_bytes:
+        for message in archive:
+            sessions[_session_key(message)].append(message)
+        fingerprints = {key: _session_fingerprint(rows) for key, rows in sessions.items()}
+        require_epoch(cursor, learner_id, memory_epoch)
+        index_sessions = store.sync_conversation_chunk_sessions(
+            learner_id, actor_id, CHUNK_RECIPE, fingerprints,
+            lambda key: _build_chunks(sessions[key], learner_id, actor_id), cursor=cursor)
+        store.prune_legacy_conversation_chunks(cursor, learner_id, actor_id, CHUNK_RECIPE)
+        cursor.connection.commit()
     if not filtered or not budget_bytes:
         result["diagnostics"].update(chunk_count=0, matched_chunk_count=0, selected_hit_count=0)
         # The plan channel is independent of the conversation archive: an empty
@@ -370,30 +530,72 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
         return result
 
     def _index_sources(eligible):
-        current_chunks = chunk_conversation_messages(eligible, learner_id, actor_id)
-        order_by_id = {message["source_id"]: message.get("source_order", 0) for message in eligible}
-        for chunk in current_chunks:
-            orders = [order_by_id[source_id] for source_id in chunk["source_ids"]]
-            chunk["first_source_order"] = min(orders)
-            chunk["last_source_order"] = max(orders)
-        store.upsert_conversation_chunks(learner_id, actor_id, current_chunks)
-        return {chunk["chunk_id"]: chunk for chunk in current_chunks}
+        if cursor is None:
+            current_chunks = _build_chunks(eligible, learner_id, actor_id)
+            store.upsert_conversation_chunks(learner_id, actor_id, current_chunks)
+            return len(current_chunks), {"candidate_chunk_keys": [chunk["chunk_id"] for chunk in current_chunks]}, {
+                chunk["chunk_id"]: chunk["text"] for chunk in current_chunks}
+        if len(eligible) == len(archive):
+            return sum(state["chunk_count"] for state in index_sessions.values()), {"cursor": cursor}, {}
+        selected = defaultdict(list)
+        for message in eligible:
+            selected[_session_key(message)].append(message)
+        partial_sessions, partial_chunk_keys = [], []
+        chunk_count = 0
+        for key, full_session in sessions.items():
+            rows = selected.get(key, [])
+            state = index_sessions[key]
+            if len(rows) == len(full_session):
+                chunk_count += state["chunk_count"]
+            elif rows:
+                partial_sessions.append(key)
+                fingerprint = _session_fingerprint(rows)
+                if fingerprint != state["partial_fingerprint"]:
+                    require_epoch(cursor, learner_id, memory_epoch)
+                    keys = store.sync_conversation_partial_session(
+                        learner_id, actor_id, CHUNK_RECIPE, key, fingerprint,
+                        _build_chunks(rows, learner_id, actor_id), cursor=cursor)
+                    state.update(partial_fingerprint=fingerprint, partial_chunk_keys=keys)
+                partial_chunk_keys.extend(state["partial_chunk_keys"])
+            elif exclude_source_id is not None and any(exclude_source_id in
+                    (row["source_id"], row.get("pair_source_id"), row.get("paired_source_id"))
+                    for row in full_session):
+                # Date-only exclusions are handled by SQL on activity_days.
+                partial_sessions.append(key)
+        cursor.connection.commit()
+        return chunk_count + len(partial_chunk_keys), {
+            "cursor": cursor, "partial_session_keys": partial_sessions,
+            "partial_chunk_keys": partial_chunk_keys,
+        }, {}
 
-    chunks = _index_sources(filtered)
+    chunk_count, search_scope, chunk_texts = _index_sources(filtered)
     query_vector = None
     identity = None
     degraded = None
 
-    def _fill_embeddings(embedder, current_chunks):
-        missing = store.chunk_embedding_status(learner_id, actor_id, CHUNK_RECIPE, embedder.identity)
-        keys = [key for key in missing if key in current_chunks]
-        if not keys:
+    def _fill_embeddings(embedder):
+        if cursor is None:
+            missing = store.chunk_embedding_status(learner_id, actor_id, CHUNK_RECIPE, embedder.identity)
+            pending = {key: chunk_texts[key] for key in missing if key in chunk_texts}
+        else:
+            with _embedding_attempt(cursor):
+                pending = store.conversation_chunks_needing_embeddings(
+                    learner_id, actor_id, CHUNK_RECIPE, embedder.identity, cursor=cursor,
+                    partial_chunk_keys=search_scope.get("partial_chunk_keys", ()))
+        if not pending:
             return
-        vectors = embedder.source_vectors([current_chunks[key]["text"] for key in keys])
-        for key, vector in zip(keys, vectors):
-            if vector is not None:
+        vectors = embedder.source_vectors(list(pending.values()))
+        embeddings = [(key, unit_vector(vector)) for key, vector in zip(pending, vectors) if vector is not None]
+        if cursor is None:
+            for key, vector in embeddings:
                 store.store_chunk_embedding(learner_id, actor_id, CHUNK_RECIPE,
-                                            embedder.identity, key, unit_vector(vector))
+                                            embedder.identity, key, vector)
+        elif embeddings:
+            with _embedding_attempt(cursor):
+                require_epoch(cursor, learner_id, memory_epoch)
+                store.store_conversation_chunk_embeddings(
+                    learner_id, actor_id, CHUNK_RECIPE, embedder.identity, embeddings, cursor=cursor)
+            cursor.connection.commit()
 
     def _embedding_failed(exc):
         result["diagnostics"].update(degraded=True, degraded_reason="embedding_unavailable",
@@ -410,9 +612,9 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
                                      degraded_error="runtime is not configured")
     else:
         try:
-            embedder = _embedder(store, runtime, learner_id, actor_id)
+            embedder = _embedder(store, runtime, learner_id, actor_id, memory_epoch)
             identity = embedder.identity
-            _fill_embeddings(embedder, chunks)
+            _fill_embeddings(embedder)
             query_vector = unit_vector(embedder.embed_many([query])[0])
         except PermissionError:
             raise
@@ -429,7 +631,7 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
             query_vector=query_vector if use_vector else None,
             limit=limit, session_id=str(session_id) if session_id else None,
             time_filter=temporal if temporal.get("applied", True) else None, rrf_k=RRF_K,
-            min_similarity=MIN_SEMANTIC_SIMILARITY, candidate_chunk_keys=chunks)
+            min_similarity=MIN_SEMANTIC_SIMILARITY, **search_scope)
 
     def _eligible(batch):
         # Stale-proofing: a hit may only contribute sources that are still in
@@ -483,16 +685,7 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
         return [row[2] for row in entries]
 
     def _collect_pool(use_vector):
-        """One ranked scan over the fixed authorized snapshot.
-
-        The whole candidate set is fetched in a single store call (bounded by
-        SNAPSHOT_SCAN_ROWS, restricted to the current snapshot's chunk keys):
-        IDF statistics, both rank channels and the fused order are computed
-        on exactly the same set, so no sample-to-sample rank drift can move a
-        candidate between calls, and the search costs one round trip. The
-        caller-side eligibility filter stays: a hit may only contribute
-        sources that are still in the authorized snapshot this request read.
-        """
+        """Rank one authorized snapshot and recheck source membership."""
         started = time.monotonic()
         batch = _search(use_vector=use_vector, limit=SNAPSHOT_SCAN_ROWS)
         latency_ms = round((time.monotonic() - started) * 1000, 1)
@@ -512,11 +705,11 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
                     "requested_from": temporal.get("from"),
                     "requested_through": temporal.get("through")}
         filtered = messages
-        chunks = _index_sources(filtered)
+        chunk_count, search_scope, chunk_texts = _index_sources(filtered)
         result["eligible_source_ids"] = [message["source_id"] for message in filtered]
         result["diagnostics"]["eligible_message_count"] = len(filtered)
         try:
-            _fill_embeddings(embedder, chunks)
+            _fill_embeddings(embedder)
         except PermissionError:
             raise
         except embedding_errors as exc:
@@ -541,7 +734,7 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
     if pool and not degraded and query_vector is not None:
         message_by_id = {message["source_id"]: message for message in filtered}
         pool, span_rerank_diag = _rerank_pool_by_message_similarity(
-            pool, query_vector, store, learner_id, actor_id, embedder, message_by_id)
+            pool, query_vector, store, learner_id, actor_id, embedder, message_by_id, memory_epoch)
 
     hits, near_duplicate_deferred, near_duplicate_groups, _admitted = \
         _diversify_near_duplicates(pool, store, learner_id, actor_id)
@@ -550,7 +743,7 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
                                               for source_id in hit.get("source_ids") or []))
 
     result["diagnostics"].update(
-        chunk_count=len(chunks), matched_chunk_count=len(hits),
+        chunk_count=chunk_count, matched_chunk_count=len(hits),
         near_duplicate_deferred=near_duplicate_deferred,
         near_duplicate_groups=near_duplicate_groups,
         near_duplicate_delivery_cap=NEAR_DUPLICATE_DELIVERY_CAP,
@@ -568,25 +761,15 @@ def recall_own_conversation(store, runtime, learner_id, actor_id, query, *, sess
                              student_audience=student_audience)
         return result
 
-    # Correction links are known before selection so a delivered quote can
-    # carry its counterpart (corrected original or correction) through the
-    # same budget trials as its chunk.
+    # Keep correction provenance on the selected quotes.
+    packed_hits = _packed_input(hits)
     correction_refs = store.memory_source_correction_refs(
-        learner_id, list({source_id for hit in hits[:SEARCH_LIMIT]
+        learner_id, list({source_id for hit in packed_hits
                           for source_id in hit.get("source_ids") or []}))
     text, quotes, selected_hits, selection_diagnostics = _select_quotes(
         [{"source_ids": hit["source_ids"], "spans": hit["spans"], "score": hit["score"],
-          "chunk_id": hit["chunk_key"]} for hit in _packed_input(hits)], filtered, budget_bytes,
+          "chunk_id": hit["chunk_key"]} for hit in packed_hits], filtered, budget_bytes,
         correction_refs=correction_refs)
-    superseded_by = {message["source_id"]: message["superseded_by"]
-                     for message in filtered if message.get("superseded_by")}
-    for quote in quotes:
-        if quote["source_id"] in correction_refs:
-            quote["corrects_source_id"] = correction_refs[quote["source_id"]]
-        if quote["source_id"] in superseded_by:
-            # A quote from a corrected original never masquerades as a current
-            # fact: the correcting source id travels with it.
-            quote["superseded_by"] = superseded_by[quote["source_id"]]
     result["diagnostics"].update(
         selected_hit_count=len(selected_hits),
         pair_incomplete_source_ids=selection_diagnostics["pair_incomplete_source_ids"],
@@ -608,13 +791,13 @@ def _lesson_plan_context(result, store, learner_id, query, *, student_audience, 
     """P2: approved lesson plans as bounded context, never student evidence.
 
     Only this learner's own approved plans are eligible; the student projection
-    redacts the stored answer spans exactly like ``get_lesson`` does. A plan
+    redacts answer sections exactly like ``get_lesson`` does. A plan
     does not prove completion - the field is context for the reply, never
     evidence of a student achievement. An unavailable plan channel degrades to
     an empty list with a visible diagnostic instead of failing the evidence
     path.
     """
-    from .unified_memory_store import redact_lesson_text
+    from .unified_memory_store import student_lesson_text
     from psycopg2 import Error as DatabaseError
     try:
         plans = store.search_lesson_plan_context(learner_id, query, limit=limit)
@@ -627,7 +810,7 @@ def _lesson_plan_context(result, store, learner_id, query, *, student_audience, 
     for row in plans:
         lesson_text = row["lesson_text"]
         if student_audience:
-            lesson_text, _ = redact_lesson_text(lesson_text, row.get("answer_sections") or [])
+            lesson_text = student_lesson_text(lesson_text)
         documents.append({
             "kind": "lesson_plan",
             "lesson_id": str(row["id"]),

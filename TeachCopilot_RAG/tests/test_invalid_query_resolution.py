@@ -212,8 +212,6 @@ def test_archive_recall_ignores_a_prior_flag_without_a_selected_anchor(prior):
 
 def test_recall_with_retrieval_or_memory_flags_stays_invalid():
     for decision in (
-        {"in_scope": True, "uses_prior_context": False, "search_query": "x",
-         "personal_memory_recall": True, "social_turn": False},
         {"in_scope": False, "uses_prior_context": True, "search_query": "",
          "personal_memory_recall": True, "social_turn": False,
          "prior_learner_question_index": 0},

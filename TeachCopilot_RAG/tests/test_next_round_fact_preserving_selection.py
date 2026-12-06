@@ -27,6 +27,7 @@ The recorded defects this file pins:
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import date, datetime
@@ -35,6 +36,7 @@ from local_app import unified_memory_recall as recall_module
 from local_app.unified_memory_recall import recall_own_conversation
 from local_app.conversation_retrieval import (CHUNK_RECIPE, EXCHANGE_EXTENSION, CHUNK_SIZE,
                                               chunk_conversation_messages, _select_quotes)
+from local_app.recall_quote_guard import recall_quote_guard
 
 
 class ScriptedRuntime:
@@ -452,6 +454,29 @@ class TestRelevanceFirstPacking:
 
 
 class TestCorrectionCompleteness:
+    def test_teacher_correction_reaches_packed_recall_with_original(self):
+        question = "Сколько примеров из 10 я решил без ошибок?"
+        original = _row("student", "Решил 7 примеров из 10 без ошибок.", paired="answer")
+        original.update(superseded_by="teacher-note",
+                        correction_text="Дома без ошибок решено 5 примеров из 10.")
+        assistant = _row("answer", "Ты решил 7 примеров из 10 без ошибок.",
+                         role="assistant", author_role="assistant", order=2, pair="student")
+        store = DeepCrowdStore([original, assistant], ["student", "answer"])
+
+        result = recall_own_conversation(store, ScriptedRuntime(), "child", "account",
+                                         question, budget_bytes=8000)
+        packed = json.loads(result["system_text"])
+        quote = next(row for row in packed["messages"] if row["text"] == original["text"])
+        assert quote["corrected"] is True
+        assert quote["correction"] == {"author_role": "teacher", "text": original["correction_text"]}
+        assert next(row for row in packed["messages"] if row["role"] == "assistant")["usage"] == "context_only"
+        assert "заменяет" in packed["notice"]
+        assert result["sources"][0]["superseded_by"] == "teacher-note"
+        check = recall_quote_guard("Дословно про примеры из 10", result["sources"], original["text"])
+        assert check["status"] == "model_verbatim" and check["match"] == "full"
+        check = recall_quote_guard("Дословно про примеры из 10", result["sources"], "Решено пять.")
+        assert check["status"] == "skipped_correction" and "answer" not in check
+
     def _rows(self):
         original = _row("orig", "Сверим запись: брат старше ученика на пять лет.", order=1)
         corrected = dict(_row("corr", "Зафиксировали исправление: брат старше ученика на семь лет.",
@@ -459,7 +484,7 @@ class TestCorrectionCompleteness:
         # The correcting source carries the link to the original it corrects
         # (as the correction refs provide evaluation-side and store-side).
         corrected["corrects_source_id"] = "orig"
-        original["superseded_by"] = "corr"
+        original.update(superseded_by="corr", correction_text=corrected["text"])
         return [original, corrected]
 
     def test_a_delivered_correction_pulls_its_original_into_the_evidence(self):
@@ -476,22 +501,23 @@ class TestCorrectionCompleteness:
             "the correction travels with the original it corrects"
         assert diag["correction_incomplete_source_ids"] == []
 
-    def test_the_original_without_its_correction_is_reported_when_budget_blocks(self):
+    def test_the_original_and_paired_answer_are_omitted_when_correction_cannot_fit(self):
         rows = self._rows()
-        hit = {"chunk_key": "k1", "source_ids": ["orig"],
+        answer = _row("answer", "Да, на пять лет.", role="assistant", author_role="assistant",
+                      order=3, pair="orig")
+        hit = {"chunk_key": "k1", "source_ids": ["orig", "answer"],
                "spans": [{"source_id": "orig", "role": "user", "start": 0,
-                          "end": len(rows[0]["text"]), "chunk_start": 0,
-                          "chunk_end": len(rows[0]["text"])}],
+                          "end": len(rows[0]["text"])},
+                         {"source_id": "answer", "role": "assistant", "start": 0,
+                          "end": len(answer["text"])}],
                "score": 1.0, "chunk_id": "k1"}
-        # A budget that fits only the bare original: the correction must be
-        # visible as an incomplete link, never silently absent.
-        bare_size = len(_select_quotes([hit], [rows[0]], 999999)[0].encode("utf-8"))
-        text, quotes, selected, diag = _select_quotes([hit], rows, bare_size,
+        bare = {k: v for k, v in rows[0].items() if k not in {"superseded_by", "correction_text"}}
+        bare_size = len(_select_quotes([hit], [bare, answer], 8000)[0].encode("utf-8"))
+        text, quotes, selected, diag = _select_quotes([hit], [*rows, answer], bare_size,
                                                       correction_refs={"corr": "orig"})
-        delivered = {quote["source_id"] for quote in quotes}
-        assert "orig" in delivered, "the recorded words are not silently dropped"
+        assert text == "" and quotes == [] and selected == []
         assert diag["correction_incomplete_source_ids"] == ["orig"], \
-            "a delivered original without its correction is reported"
+            "the omitted corrected quote is reported"
 
 
 class TestNearEpisodeDisambiguation:

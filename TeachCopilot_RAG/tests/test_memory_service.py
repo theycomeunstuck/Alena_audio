@@ -180,6 +180,67 @@ def test_only_approved_tail_is_selected_and_staleness_remains_visible():
     assert selected["version_id"] == "v1"
 
 
+def test_approved_chat_memory_accepts_personal_memory_and_picks_latest_version():
+    personal = {"approved": True, "method": "personal_memory", "topic_id": "math.test",
+                "version_id": "pm-1", "base_revision": 2,
+                "context": {"text": "PERSONAL APPROVED", "sources": [{"source_id": "s1"}], "evidence_ids": ["s1"]}}
+    tail = {"approved": True, "method": "tail", "topic_id": "math.test",
+            "version_id": "tail-1", "base_revision": 2,
+            "context": {"text": "TAIL APPROVED", "sources": [{"source_id": "s1"}], "evidence_ids": ["s1"]}}
+    graph = {"approved": True, "method": "personal_graph", "topic_id": "math.test",
+             "version_id": "pg-1", "base_revision": 2,
+             "context": {"text": "GRAPH APPROVED", "sources": []}}
+    draft_tail = {"approved": False, "method": "tail", "topic_id": "math.test",
+                  "version_id": "tail-draft", "base_revision": 2,
+                  "context": {"text": "TAIL DRAFT", "sources": []}}
+
+    only_personal = approved_chat_memory(
+        {"revision": 2, "sources": [], "versions": [draft_tail, graph, personal]}, "math.test")
+    assert only_personal["version_id"] == "pm-1"
+    assert only_personal["method"] == "personal_memory"
+    assert only_personal["text"] == "PERSONAL APPROVED"
+    assert only_personal["stale"] is False
+
+    newer_tail = approved_chat_memory(
+        {"revision": 2, "sources": [], "versions": [tail, personal]}, "math.test")
+    assert newer_tail["version_id"] == "tail-1"
+    assert newer_tail["method"] == "tail"
+    assert newer_tail["text"] == "TAIL APPROVED"
+
+    newer_personal = approved_chat_memory(
+        {"revision": 2, "sources": [], "versions": [personal, tail]}, "math.test")
+    assert newer_personal["version_id"] == "pm-1"
+    assert newer_personal["method"] == "personal_memory"
+
+    only_graph = approved_chat_memory(
+        {"revision": 2, "sources": [], "versions": [graph]}, "math.test")
+    assert only_graph == {"text": "", "sources": [], "stale": False, "version_id": None}
+
+
+def test_approved_chat_memory_keeps_staleness_and_correction_handling_for_personal_memory():
+    base = {"approved": True, "topic_id": "math.test", "version_id": "pm-1", "base_revision": 1,
+            "state": {"method": "personal_memory"},
+            "context": {"method": "personal_memory", "text": "ORIGINAL OBSERVATION",
+                        "sources": [{"source_id": "s1", "role": "teacher", "text": "ORIGINAL"}],
+                        "evidence_ids": ["s1"]}}
+    stale = approved_chat_memory({"revision": 2, "sources": [
+        {"source_id": "s1", "topic_id": "math.test"},
+        {"source_id": "s2", "topic_id": "math.test"},
+    ], "versions": [deepcopy(base)]}, "math.test")
+    assert stale["version_id"] == "pm-1"
+    assert stale["stale"] is True
+    assert stale["text"] == "ORIGINAL OBSERVATION"
+
+    withheld = approved_chat_memory({"revision": 1, "sources": [
+        {"source_id": "s1", "topic_id": "math.test"},
+        {"source_id": "fix-1", "topic_id": "math.test", "corrects_source_id": "s1"},
+    ], "versions": [deepcopy(base)]}, "math.test")
+    assert withheld["version_id"] is None
+    assert withheld["text"] == ""
+    assert withheld["stale"] is True
+    assert withheld["withheld_reason"] == "source_correction_requires_review"
+
+
 class ApiStore:
     def __init__(self):
         self.user = {"account_id": "teacher-a", "role": "teacher"}

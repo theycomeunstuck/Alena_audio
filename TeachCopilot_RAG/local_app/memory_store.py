@@ -10,19 +10,56 @@ import inspect
 import json
 import base64
 import re
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
+from psycopg2 import sql
 from psycopg2.extras import Json
 
+from .memory_epoch import MemoryErasedDuringProcessing, read_epoch
 from .timezones import DEFAULT_DISPLAY_TIMEZONE, utc_datetime, validate_timezone
 
 
 DIALOGUE_CONTEXT_CHARS = 600
 SESSION_END_CONTEXT_CHARS = 1200
 ARCHIVE_MEMORY_METHODS = ("personal_graph", "personal_memory")
+
+# Children precede their parents so counts include rows reached by cascades.
+_MEMORY_ERASE_TABLES = (
+    "dialogue_catalog_chunks", "dialogue_catalog_scopes",
+    "daily_checkin_events", "daily_checkins", "learning_messages",
+    "session_summary_versions", "conversation_summary_versions",
+    "unified_conversation_chunks", "unified_conversation_chunk_sessions", "unified_summary_versions",
+    "unified_processing_claims", "unified_processing_runs",
+    "unified_personal_changes", "unified_academic_candidates",
+    "unified_lesson_states", "unified_lesson_assignments", "unified_lessons",
+    "next_steps", "memory_versions", "memory_jobs", "memory_sources",
+    "learning_sessions", "personal_graph_indexes", "personal_graph_source_embedding_cache",
+    "card_proposals", "proposal_batch_cards",
+)
+_GRAPH_ARCHIVE_TABLES = ("index_jobs", "source_chunks", "turns", "lessons")
+_LEARNER_CARD_TABLES = (
+    "account_learners", "competencies", "error_patterns", "scaffolding",
+    "learner_events", "points_ledger", "projects", "ai_observations", "card_audit",
+)
+
+
+def is_group_note(metadata) -> bool:
+    """Whether a lesson proposal carries one teacher text written for several learners.
+
+    Proposals stored before the top-level flag marked each per-learner copy.
+    """
+    metadata = metadata or {}
+    if metadata.get("group_note"):
+        return True
+    sources = metadata.get("memory_sources")
+    if not isinstance(sources, dict) or len(sources) < 2:
+        return False
+    return any(isinstance(entry, dict) and entry.get("group_note")
+               for value in sources.values() for entry in (value if isinstance(value, list) else [value]))
 
 
 class MemoryQueueFullError(RuntimeError):
@@ -31,6 +68,10 @@ class MemoryQueueFullError(RuntimeError):
 
 class MemoryIdempotencyConflict(ValueError):
     """An existing client identifier was reused for different input."""
+
+
+class ChatTurnConflict(ValueError):
+    """The session or an earlier turn does not accept this message now."""
 
 
 class LearningSessionNotCompletedError(RuntimeError):
@@ -371,7 +412,155 @@ def reviewed_snapshot_context(snapshot, version, learner_id, topic_id):
     return result
 
 
+def learner_fully_erased(cur, learner_id, actor_id, *, admin=False):
+    """Check the erasure receipt without treating a recreated card as erased."""
+    cur.execute("""SELECT 1 FROM teachcopilot.memory_erase_requests
+        WHERE learner_id=%s AND full_erase AND (%s OR requested_by=%s)
+        AND NOT EXISTS (SELECT 1 FROM teachcopilot.learners WHERE learner_id=%s)
+        LIMIT 1""", (learner_id, admin, actor_id, learner_id))
+    return cur.fetchone() is not None
+
+
 class MemoryStoreMixin:
+    def get_memory_erase_epoch(self, learner_id):
+        with self._connect() as conn, conn.cursor() as cur:
+            return read_epoch(cur, learner_id)
+
+    def learner_fully_erased(self, learner_id, actor_id, *, admin=False):
+        with self._connect() as conn, conn.cursor() as cur:
+            return learner_fully_erased(cur, learner_id, actor_id, admin=admin)
+
+    def erase_learner_memory(self, learner_id, actor_id, *, confirm_learner_id, full=False,
+                             memory_journal_path=None, chat_journal_path=None):
+        """Erase PostgreSQL memory and persist the keys needed for external cleanup."""
+        from .chat_response_journal import default_chat_journal_path
+        from .memory_erasure import journal_path_for_erasure
+        from .memory_response_journal import default_journal_path
+        from .memory_ported.personal_memory_lab.backends import scope
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT a.role FROM teachcopilot.accounts a
+                WHERE a.id=%s AND a.active FOR SHARE""", (actor_id,))
+            actor = cur.fetchone()
+            if not actor or actor["role"] not in ("teacher", "admin"):
+                raise PermissionError("teacher or admin role required")
+            if actor["role"] == "teacher":
+                cur.execute("""SELECT 1 FROM teachcopilot.account_learners
+                    WHERE account_id=%s AND learner_id=%s AND relationship='teacher'
+                    UNION ALL SELECT 1 FROM teachcopilot.memory_erase_requests
+                    WHERE requested_by=%s AND learner_id=%s AND full_erase AND NOT EXISTS (
+                        SELECT 1 FROM teachcopilot.learners WHERE learner_id=%s) LIMIT 1""",
+                    (actor_id, learner_id, actor_id, learner_id, learner_id))
+                if cur.fetchone() is None:
+                    raise PermissionError("learner access denied")
+            if confirm_learner_id != learner_id:
+                raise ValueError("confirm_learner_id must match learner_id")
+            if type(full) is not bool:
+                raise ValueError("full must be a boolean")
+
+            # Match the confirmation path's batch-before-card lock order.
+            cur.execute("""SELECT b.proposal_id FROM teachcopilot.proposal_batches b
+                JOIN teachcopilot.proposal_batch_cards c USING (proposal_id)
+                WHERE c.learner_id=%s ORDER BY b.proposal_id FOR UPDATE OF b""", (learner_id,))
+            batch_ids = [row["proposal_id"] for row in cur.fetchall()]
+            cur.execute("SELECT 1 FROM teachcopilot.learners WHERE learner_id=%s FOR UPDATE", (learner_id,))
+            if cur.fetchone() is None:
+                cur.execute("""SELECT 1 FROM teachcopilot.memory_erase_requests
+                    WHERE learner_id=%s AND full_erase AND (%s OR requested_by=%s) LIMIT 1""",
+                    (learner_id, actor["role"] == "admin", actor_id))
+                if cur.fetchone() is not None:
+                    tables = [*_MEMORY_ERASE_TABLES, "learners", "proposal_batches",
+                              *(f"nirs_personal_memory.{table}" for table in _GRAPH_ARCHIVE_TABLES)]
+                    if full:
+                        tables.extend([*_LEARNER_CARD_TABLES, "source_snapshots"])
+                    return {"deleted": dict.fromkeys(tables, 0), "graph_run_ids": [], "memory_job_ids": []}
+                if actor["role"] == "teacher":
+                    raise PermissionError("learner access denied")
+                raise KeyError(learner_id)
+            if actor["role"] == "teacher":
+                cur.execute("""SELECT 1 FROM teachcopilot.account_learners
+                    WHERE account_id=%s AND learner_id=%s AND relationship='teacher' FOR SHARE""",
+                    (actor_id, learner_id))
+                if cur.fetchone() is None:
+                    raise PermissionError("learner access denied")
+
+            cur.execute("""UPDATE teachcopilot.learners
+                SET memory_erase_epoch=nextval('teachcopilot.memory_erase_epoch_seq')
+                WHERE learner_id=%s""", (learner_id,))
+
+            cur.execute("""SELECT id::text AS job_id FROM teachcopilot.memory_jobs
+                WHERE learner_id=%s ORDER BY id""", (learner_id,))
+            job_ids = [row["job_id"] for row in cur.fetchall()]
+            cur.execute("""SELECT run_id FROM teachcopilot.personal_graph_indexes
+                WHERE learner_id=%s""", (learner_id,))
+            run_ids = {row["run_id"] for row in cur.fetchall()}
+            cur.execute("SELECT to_regclass('nirs_personal_memory.lessons') AS archive")
+            if cur.fetchone()["archive"]:
+                cur.execute("SELECT DISTINCT run_id FROM nirs_personal_memory.lessons WHERE learner_id=%s",
+                            (learner_id,))
+                run_ids.update(row["run_id"] for row in cur.fetchall())
+
+            cur.execute("""INSERT INTO teachcopilot.memory_erase_requests
+                (learner_id,requested_by,full_erase,memory_job_ids,graph_group_ids,memory_journal_path,chat_journal_path)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)""", (learner_id, actor_id, full, job_ids,
+                [scope(run_id, learner_id) for run_id in sorted(run_ids)],
+                journal_path_for_erasure(memory_journal_path, default_journal_path),
+                journal_path_for_erasure(chat_journal_path, default_chat_journal_path)))
+
+            deleted = {}
+            for table in _GRAPH_ARCHIVE_TABLES:
+                name = f"nirs_personal_memory.{table}"
+                cur.execute("SELECT to_regclass(%s) AS relation", (name,))
+                deleted[name] = (self._delete_memory_rows(cur, "nirs_personal_memory", table, learner_id)
+                                 if cur.fetchone()["relation"] else 0)
+            for table in _MEMORY_ERASE_TABLES:
+                deleted[table] = self._delete_memory_rows(cur, "teachcopilot", table, learner_id)
+
+            cur.execute("""DELETE FROM teachcopilot.proposal_batches b
+                WHERE b.proposal_id=ANY(%s) AND NOT EXISTS (
+                    SELECT 1 FROM teachcopilot.proposal_batch_cards c WHERE c.proposal_id=b.proposal_id
+                )""", (batch_ids,))
+            deleted["proposal_batches"] = cur.rowcount
+            # A shared proposal keeps the other learners' entries.
+            cur.execute("""UPDATE teachcopilot.proposal_batches SET metadata =
+                (metadata #- ARRAY['memory_sources', %s]) - 'notes'
+                WHERE proposal_id=ANY(%s)""", (learner_id, batch_ids))
+            cur.execute("""UPDATE teachcopilot.proposal_batches SET metadata =
+                jsonb_set(metadata, '{learner_ids}', (metadata->'learner_ids') - %s::text)
+                WHERE proposal_id=ANY(%s) AND jsonb_typeof(metadata->'learner_ids')='array'""",
+                (learner_id, batch_ids))
+
+            deleted["learners"] = 0
+            if full:
+                for table in _LEARNER_CARD_TABLES:
+                    cur.execute(sql.SQL("SELECT count(*) FROM {} WHERE learner_id=%s").format(
+                        sql.Identifier("teachcopilot", table)), (learner_id,))
+                    deleted[table] = cur.fetchone()["count"]
+                cur.execute("""DELETE FROM teachcopilot.source_snapshots
+                    WHERE source_kind='learner_card' AND source_key=%s""", (learner_id,))
+                deleted["source_snapshots"] = cur.rowcount
+                cur.execute("""UPDATE teachcopilot.save_operations s SET result = (
+                    SELECT coalesce(jsonb_agg(card ORDER BY position), '[]'::jsonb)
+                    FROM jsonb_array_elements(s.result) WITH ORDINALITY AS items(card, position)
+                    WHERE card->>'learner_id' IS DISTINCT FROM %s
+                ) WHERE result @> jsonb_build_array(jsonb_build_object('learner_id', %s::text))""",
+                    (learner_id, learner_id))
+                cur.execute("DELETE FROM teachcopilot.learners WHERE learner_id=%s", (learner_id,))
+                deleted["learners"] = cur.rowcount
+            elif any(deleted.values()):
+                # Fences stale memory updates while preserving the card revision.
+                cur.execute("""UPDATE teachcopilot.learners SET
+                    memory_source_revision=memory_source_revision+1,
+                    memory_chat_source_revision=memory_chat_source_revision+1,
+                    unified_changes_revision=unified_changes_revision+1 WHERE learner_id=%s""", (learner_id,))
+        return {"deleted": deleted, "graph_run_ids": sorted(run_ids), "memory_job_ids": job_ids}
+
+    @staticmethod
+    def _delete_memory_rows(cur, schema, table, learner_id):
+        cur.execute(sql.SQL("DELETE FROM {} WHERE learner_id=%s").format(
+            sql.Identifier(schema, table)), (learner_id,))
+        return cur.rowcount
+
     @staticmethod
     def _student_session_actor(cur, session):
         cur.execute("""SELECT 1 FROM teachcopilot.accounts a
@@ -393,7 +582,7 @@ class MemoryStoreMixin:
     def _memory_learner(cur, learner_id, expected_revision=None, lock="UPDATE"):
         if lock not in ("UPDATE", "SHARE"):
             raise ValueError("invalid lock")
-        cur.execute("SELECT revision,memory_source_revision,memory_chat_source_revision FROM teachcopilot.learners WHERE learner_id=%s FOR " + lock, (learner_id,))
+        cur.execute("SELECT revision,memory_source_revision,memory_chat_source_revision,memory_erase_epoch FROM teachcopilot.learners WHERE learner_id=%s FOR " + lock, (learner_id,))
         learner = cur.fetchone()
         if learner is None:
             raise KeyError(learner_id)
@@ -430,9 +619,12 @@ class MemoryStoreMixin:
                     or str(source["actor_id"]) != str(actor_id) or source["corrects_source_id"] != corrects_source_id):
                 raise MemoryIdempotencyConflict("source key was reused for different content")
         else:
+            # A correction changes which remembered facts await review, so an
+            # open review list becomes stale too.
             cur.execute("""UPDATE teachcopilot.learners SET memory_source_revision=memory_source_revision+1,
-                memory_chat_source_revision=memory_chat_source_revision+%s WHERE learner_id=%s""",
-                (1 if child_chat else 0, learner_id))
+                memory_chat_source_revision=memory_chat_source_revision+%s,
+                unified_changes_revision=unified_changes_revision+%s WHERE learner_id=%s""",
+                (1 if child_chat else 0, 0 if corrects_source_id is None else 1, learner_id))
         return _row(source)
 
     def add_memory_source(self, learner_id, topic_id, content, actor_id, *, author_role="teacher", approved=False, observed_on=None, source_key=None, expected_revision=None, corrects_source_id=None, event_timezone=None):
@@ -681,7 +873,16 @@ class MemoryStoreMixin:
                     'session_mode':session.get('session_mode','standard'),
                     'status':'completed','messages':messages,'next_cursor':next_cursor}
 
-    def reserve_chat_message(self, session_id, learner_id, client_message_id, content, actor_id, *, author_role="student", event_timezone=None):
+    @contextmanager
+    def _chat_cursor(self, cursor):
+        """Join the caller's transaction, or open one for a single chat step."""
+        if cursor is not None:
+            yield cursor
+            return
+        with self._connect() as conn, conn.cursor() as cur:
+            yield cur
+
+    def reserve_chat_message(self, session_id, learner_id, client_message_id, content, actor_id, *, author_role="student", event_timezone=None, cursor=None):
         if author_role not in ("student", "teacher"):
             raise ValueError("chat source must be student or teacher")
         if not client_message_id or len(client_message_id) > 200:
@@ -691,7 +892,7 @@ class MemoryStoreMixin:
         if event_timezone is not None:
             event_timezone = validate_timezone(event_timezone)
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._chat_cursor(cursor) as cur:
             cur.execute("SELECT * FROM teachcopilot.learning_sessions WHERE id=%s AND learner_id=%s FOR UPDATE", (session_id,learner_id))
             session = cur.fetchone()
             if session is None:
@@ -706,19 +907,19 @@ class MemoryStoreMixin:
                     raise MemoryIdempotencyConflict("client_message_id was reused for different text")
                 return dict(_row(existing),created=False)
             if session["status"] != "active":
-                raise ValueError("learning session is already completed")
+                raise ChatTurnConflict("learning session is already completed")
             # Serialize turns within a session so server-built dialogue is complete.
             cur.execute("SELECT 1 FROM teachcopilot.learning_messages WHERE learning_session_id=%s AND status='pending'", (session_id,))
             if cur.fetchone():
-                raise ValueError("another message in this session is still pending")
+                raise ChatTurnConflict("another message in this session is still pending")
             child_chat = author_role == "student" and self._student_session_actor(cur,session)
             source = self._memory_source(cur,learner_id,session["topic_id"],actor_id,content,author_role=author_role,session_id=session_id,approved=author_role=="teacher",source_key=f"chat:{session_id}:{client_message_id}:student",event_timezone=session.get("event_timezone") or event_timezone,child_chat=child_chat)
             cur.execute("""INSERT INTO teachcopilot.learning_messages(learning_session_id,learner_id,client_message_id,source_id,content_hash)
                 VALUES (%s,%s,%s,%s,%s) RETURNING *""", (session_id,learner_id,client_message_id,source["id"],digest))
             return dict(_row(cur.fetchone()),created=True)
 
-    def complete_chat_message(self, session_id, client_message_id, response):
-        with self._connect() as conn, conn.cursor() as cur:
+    def complete_chat_message(self, session_id, client_message_id, response, *, cursor=None):
+        with self._chat_cursor(cursor) as cur:
             cur.execute("SELECT * FROM teachcopilot.learning_messages WHERE learning_session_id=%s AND client_message_id=%s FOR UPDATE", (session_id,client_message_id))
             message = cur.fetchone()
             if message is None:
@@ -747,6 +948,45 @@ class MemoryStoreMixin:
             cur.execute("""UPDATE teachcopilot.learning_messages SET status='completed',response=%s,assistant_source_id=%s,completed_at=now()
                 WHERE id=%s RETURNING *""", (Json(response),source["id"],message["id"]))
             return _row(cur.fetchone())
+
+    def record_chat_exchange(self, session_id, learner_id, client_message_id, student_text, assistant_text,
+                             actor_id, *, event_timezone=None):
+        """Archive a turn generated outside the chat route as one completed chat turn.
+
+        Both chat steps share one transaction, so a retry never meets a half
+        written turn. An empty assistant text completes the turn with the
+        student source only.
+        """
+        reply = assistant_text if assistant_text.strip() else ""
+        response = {"object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply},
+                                 "finish_reason": "stop"}],
+                    "answer_routing": {"backend": "external", "reason": "external_exchange"},
+                    "learning_session_id": str(session_id), "client_message_id": client_message_id,
+                    "memory_version_id": None, "memory_stale": False}
+        with self._connect() as conn, conn.cursor() as cur:
+            message = self.reserve_chat_message(session_id, learner_id, client_message_id, student_text,
+                                                actor_id, event_timezone=event_timezone, cursor=cur)
+            created = message["created"]
+            if created and reply:
+                message = self.complete_chat_message(session_id, client_message_id, response, cursor=cur)
+            elif created:
+                # A source cannot be empty: the turn completes without one.
+                cur.execute("""UPDATE teachcopilot.learning_messages SET status='completed',response=%s,completed_at=now()
+                    WHERE id=%s RETURNING *""", (Json(response), message["id"]))
+                message = _row(cur.fetchone())
+            elif message["status"] != "completed":
+                raise ChatTurnConflict("this client_message_id belongs to an unfinished or failed turn")
+            else:
+                stored = ""
+                if message["assistant_source_id"] is not None:
+                    cur.execute("SELECT content FROM teachcopilot.memory_sources WHERE id=%s AND learner_id=%s",
+                                (message["assistant_source_id"], learner_id))
+                    stored = cur.fetchone()["content"]
+                if stored != reply:
+                    raise MemoryIdempotencyConflict("client_message_id was reused for a different reply")
+        return {"student_source_id": message["source_id"],
+                "assistant_source_id": message["assistant_source_id"], "replayed": not created}
 
     def fail_chat_message(self, session_id, client_message_id, error=None, unknown_outcome=True):
         status = "unknown_outcome" if unknown_outcome else "failed"
@@ -801,7 +1041,7 @@ class MemoryStoreMixin:
     def get_own_conversation_messages(self, learner_id, actor_id, *, limit=20,
                                       active_day_limit=None, learning_timezone=None,
                                       exclude_source_id=None, before_source_order=None, as_of=None,
-                                      _cursor=None):
+                                      learning_session_id=None, _cursor=None, _include_correction_text=False):
         """Read one actor's own messages and associated assistant context.
 
         Every actual student message remains eligible even if generation failed.
@@ -823,9 +1063,24 @@ class MemoryStoreMixin:
         cutoff = utc_datetime(as_of) if as_of is not None else datetime.now(timezone.utc)
         values = {"learner": learner_id, "actor": str(actor_id), "limit": limit,
                   "day_limit": active_day_limit, "excluded": exclude_source_id,
-                  "before": before_source_order, "cutoff": cutoff}
+                  "before": before_source_order, "cutoff": cutoff, "session": learning_session_id,
+                  "include_correction_text": _include_correction_text}
         def query(cur):
-            cur.execute("""WITH own_pairs AS (
+            # A source is quoted with the newest correction anywhere in its chain.
+            cur.execute("""WITH RECURSIVE corrections AS (
+                SELECT c.corrects_source_id AS source_id,c.id,c.content,c.source_order
+                FROM teachcopilot.memory_sources c
+                WHERE c.learner_id=%(learner)s AND c.corrects_source_id IS NOT NULL
+                    AND c.author_role='teacher' AND c.approved AND c.created_at<=%(cutoff)s
+                UNION ALL
+                SELECT k.source_id,n.id,n.content,n.source_order
+                FROM corrections k JOIN teachcopilot.memory_sources n
+                    ON n.corrects_source_id=k.id AND n.learner_id=%(learner)s
+                    AND n.author_role='teacher' AND n.approved AND n.created_at<=%(cutoff)s
+            ), latest_correction AS (
+                SELECT DISTINCT ON (source_id) source_id,id,content FROM corrections
+                ORDER BY source_id,source_order DESC
+            ), own_pairs AS (
                 SELECT m.*,s.topic_id,s.actor_id,account.role AS actor_role
                 FROM teachcopilot.learning_messages m
                 JOIN teachcopilot.learning_sessions ls ON ls.id=m.learning_session_id
@@ -836,6 +1091,7 @@ class MemoryStoreMixin:
                     AND s.actor_id=ls.actor_id
                     AND (s.author_role=account.role OR (account.role='teacher' AND s.author_role='student'))
                 WHERE m.learner_id=%(learner)s
+                    AND (%(session)s::uuid IS NULL OR m.learning_session_id=%(session)s)
                     AND (%(excluded)s::text IS NULL OR m.source_id<>%(excluded)s)
             ), own_messages AS (
                 SELECT s.id AS source_id,s.source_order,m.actor_role AS author_role,'user'::text AS role,
@@ -847,19 +1103,17 @@ class MemoryStoreMixin:
                         THEN m.assistant_source_id END AS paired_source_id,
                     m.actor_role,s.author_role AS original_source_role,
                     s.learner_id AS learner_id,s.actor_id AS actor_id,
-                    corr.id AS superseded_by
+                    corr.id AS superseded_by,
+                    CASE WHEN %(include_correction_text)s THEN corr.content END AS correction_text
                 FROM own_pairs m JOIN teachcopilot.memory_sources s
                     ON s.id=m.source_id AND s.learner_id=m.learner_id
-                LEFT JOIN LATERAL (
-                    SELECT c.id FROM teachcopilot.memory_sources c
-                    WHERE c.corrects_source_id=s.id AND c.learner_id=s.learner_id
-                    ORDER BY c.created_at,c.id LIMIT 1) corr ON TRUE
+                LEFT JOIN latest_correction corr ON corr.source_id=s.id
                 UNION ALL
                 SELECT a.id,a.source_order,a.author_role,'assistant',a.content,a.created_at,
                     a.learning_session_id,a.topic_id,a.event_timezone,a.activity_timezone,a.activity_day,
                     'context_only',m.status,m.source_id,m.source_id,m.actor_role,a.author_role,
                     a.learner_id AS learner_id,m.actor_id AS actor_id,
-                    NULL::text AS superseded_by
+                    NULL::text AS superseded_by,NULL::text AS correction_text
                 FROM own_pairs m JOIN teachcopilot.memory_sources a
                     ON a.id=m.assistant_source_id AND a.learner_id=m.learner_id
                     AND a.learning_session_id=m.learning_session_id AND a.topic_id=m.topic_id
@@ -870,7 +1124,7 @@ class MemoryStoreMixin:
                     a.learning_session_id,a.topic_id,a.event_timezone,a.activity_timezone,a.activity_day,
                     'context_only','shown',NULL::text,NULL::text,account.role,a.author_role,
                     a.learner_id AS learner_id,c.actor_id AS actor_id,
-                    NULL::text AS superseded_by
+                    NULL::text AS superseded_by,NULL::text AS correction_text
                 FROM teachcopilot.daily_checkins c
                 JOIN teachcopilot.accounts account ON account.id::text=c.actor_id AND account.role='student'
                 JOIN teachcopilot.memory_sources a ON a.id=c.assistant_source_id
@@ -878,6 +1132,7 @@ class MemoryStoreMixin:
                     AND a.learning_session_id IS NOT DISTINCT FROM c.learning_session_id
                     AND a.author_role='assistant'
                 WHERE c.learner_id=%(learner)s AND c.actor_id=%(actor)s
+                    AND (%(session)s::uuid IS NULL OR c.learning_session_id=%(session)s)
                     AND c.shown_at IS NOT NULL AND c.shown_at<=%(cutoff)s
             ), eligible AS (
                 SELECT * FROM own_messages
@@ -901,10 +1156,15 @@ class MemoryStoreMixin:
         messages = []
         for row in reversed(rows):
             message = _row(row)
+            if not _include_correction_text:
+                message.pop("correction_text", None)
             message["created_at"] = utc_datetime(message["created_at"])
             message["content"] = message["text"]
             messages.append(message)
         return messages
+
+    def get_own_conversation_recall_messages(self, learner_id, actor_id, **options):
+        return self.get_own_conversation_messages(learner_id, actor_id, _include_correction_text=True, **options)
 
     def get_own_conversation_message_windows(self, learner_id, actor_id, windows, **options):
         """Audit F-060: read several message windows (for example the active-day
@@ -991,6 +1251,11 @@ class MemoryStoreMixin:
         # unaffected.
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('teachcopilot_memory_queue',0))")
         learner = self._memory_learner(cur,learner_id,expected_revision)
+        if isinstance(idempotency_key, str) and idempotency_key.startswith("stale-retry:"):
+            cur.execute("SELECT 1 FROM teachcopilot.memory_jobs WHERE learner_id=%s AND id::text=%s",
+                        (learner_id, idempotency_key.removeprefix("stale-retry:")))
+            if cur.fetchone() is None:
+                raise MemoryErasedDuringProcessing()
         self._recover_chat_messages(cur)
         if idempotency_key is not None:
             cur.execute("SELECT * FROM teachcopilot.memory_jobs WHERE learner_id=%s AND kind=%s AND idempotency_key=%s", (learner_id,kind,idempotency_key))
@@ -1063,7 +1328,8 @@ class MemoryStoreMixin:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('teachcopilot_memory_queue',0))")
             self._recover_memory_jobs(cur)
-            cur.execute("""SELECT j.* FROM teachcopilot.memory_jobs j WHERE j.status='queued' AND j.kind <> 'chat'
+            cur.execute("""SELECT j.*,l.memory_erase_epoch FROM teachcopilot.memory_jobs j
+                JOIN teachcopilot.learners l USING (learner_id) WHERE j.status='queued' AND j.kind <> 'chat'
                 AND NOT EXISTS (SELECT 1 FROM teachcopilot.memory_jobs busy WHERE busy.learner_id=j.learner_id AND busy.status='running')
                 AND NOT EXISTS (SELECT 1 FROM teachcopilot.memory_jobs waiting
                     WHERE waiting.status='queued' AND waiting.provider=j.provider AND waiting.priority>j.priority
@@ -1076,7 +1342,7 @@ class MemoryStoreMixin:
                 return None
             cur.execute("""UPDATE teachcopilot.memory_jobs SET status='running',worker_id=%s,started_at=now(),lease_until=now()+(%s * interval '1 second')
                 WHERE id=%s RETURNING *""", (str(worker_id),lease_seconds,job["id"]))
-            return _row(cur.fetchone())
+            return {**_row(cur.fetchone()), "memory_erase_epoch": job["memory_erase_epoch"]}
 
     def claim_interactive_chat_job(self, job_id, worker_id, lease_seconds=600):
         """Acquire a synchronous chat slot under the same durable queue limits."""
@@ -1109,6 +1375,14 @@ class MemoryStoreMixin:
             cur.execute("""UPDATE teachcopilot.memory_jobs SET lease_until=now()+(%s * interval '1 second')
                 WHERE id=%s AND status='running' AND worker_id=%s AND lease_until>now() RETURNING id""", (max(1,min(int(lease_seconds),3600)),job_id,str(worker_id)))
             return cur.fetchone() is not None
+
+    @staticmethod
+    def owns_live_memory_job(cursor, job_id, worker_id, started_at):
+        cursor.execute("SELECT id FROM teachcopilot.memory_jobs WHERE id=%s FOR UPDATE", (job_id,))
+        cursor.execute("""SELECT 1 FROM teachcopilot.memory_jobs
+            WHERE id=%s AND worker_id=%s AND started_at=%s AND status='running' AND lease_until>clock_timestamp()""",
+            (job_id, str(worker_id), started_at))
+        return cursor.fetchone() is not None
 
     @staticmethod
     def _latest_session_end_context(cur, learner_id, topic_id=None):
@@ -1323,6 +1597,24 @@ class MemoryStoreMixin:
             cur.execute(query,values)
             return _row(cur.fetchone())
 
+    @staticmethod
+    def _has_committed_session_processing_result(cur, job, result):
+        session_id = str((job["payload"] or {}).get("learning_session_id"))
+        status = result.get("status")
+        if status not in ("completed", "partial") or result.get("session_id") != session_id:
+            return False
+        try:
+            run_id = str(UUID(str(result.get("run_id"))))
+            session_id = str(UUID(session_id))
+        except ValueError:
+            return False
+        cur.execute("""SELECT 1 FROM teachcopilot.unified_processing_runs
+            WHERE id=%s AND learner_id=%s AND session_id=%s AND status=%s AND completed_at IS NOT NULL
+                AND source_fingerprint=%s AND prompt_recipe=%s AND model_identity=%s""",
+            (run_id, job["learner_id"], session_id, status, result.get("source_fingerprint"),
+             result.get("prompt_recipe"), result.get("model_identity")))
+        return cur.fetchone() is not None
+
     def finish_memory_job(self, job_id, *, result=None, error=None, unknown_outcome=False, worker_id=None, memory_state=None, next_step=None, context=None, approved=False):
         with self._connect() as conn, conn.cursor() as cur:
             # Enqueue and proposal confirmation already hold learner locks
@@ -1344,11 +1636,13 @@ class MemoryStoreMixin:
             if not job["live_lease"]:
                 unknown_outcome = job["call_started_at"] is not None
                 error = "worker_lease_expired_after_call" if unknown_outcome else "worker_lease_expired_before_call"
+            output = dict(result or {})
             stale = learner["revision"] != job["base_revision"] or learner["memory_source_revision"] != job["source_revision"]
             if stale and error is None:
-                error = "stale_revision: learner card or learning sources changed during generation"
+                # Session processing commits independently against its own source fingerprint.
+                if job["kind"] != "session_process" or not self._has_committed_session_processing_result(cur, job, output):
+                    error = "stale_revision: learner card or learning sources changed during generation"
             status = "unknown_outcome" if unknown_outcome else "failed" if error else "completed"
-            output = dict(result or {})
             if status == "completed":
                 version = None
                 if memory_state is not None:
@@ -1507,7 +1801,8 @@ class MemoryStoreMixin:
             if include_personal_graph_snapshot:
                 result.update(personal_graph_sources=graph_sources,
                     personal_graph_snapshot_fingerprint=current_graph_fingerprint,
-                    personal_graph_hidden_correction_count=hidden_graph_correction_count)
+                    personal_graph_hidden_correction_count=hidden_graph_correction_count,
+                    memory_erase_epoch=learner["memory_erase_epoch"])
             return result
 
     def approve_memory_version(self, learner_id, version_id, actor_id, expected_revision, interest_candidate_ids=None,
@@ -1678,6 +1973,9 @@ class MemoryStoreMixin:
         sources = metadata.get("memory_sources") or {}
         if not isinstance(sources,dict) or set(sources) - set(new_revisions):
             raise ValueError("proposal memory must refer only to learners in this proposal")
+        if len(new_revisions) > 1 and is_group_note(metadata):
+            # The text may describe any of the learners, so no personal archive takes it.
+            return []
         jobs = []
         for learner_id, value in sources.items():
             entries = value if isinstance(value,list) else [value]

@@ -48,6 +48,25 @@ def database_fingerprint(dsn: str | None) -> str:
         raise ResponseJournalError("Worker response journal database identity is invalid") from None
 
 
+@contextmanager
+def journal_erasure(connection, tables):
+    """Keep the delete guards in place outside this SQLite write transaction."""
+    triggers = {}
+    connection.execute("PRAGMA secure_delete=ON")
+    for table in tables:
+        name = f"{table}_no_delete"
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=? AND tbl_name=?",
+            (name, table)).fetchone()
+        if row is None:
+            raise ResponseJournalError("Response journal delete guard is missing")
+        triggers[name] = row["sql"]
+        connection.execute(f"DROP TRIGGER {name}")
+    yield
+    for statement in triggers.values():
+        connection.execute(statement)
+
+
 class MemoryResponseJournal:
     def __init__(self, path: str | Path, database_identity: str = ""):
         if not str(path).strip():
@@ -111,6 +130,25 @@ class MemoryResponseJournal:
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif application_id != APPLICATION_ID or version != SCHEMA_VERSION or tables != {"calls", "outcomes"}:
             raise ResponseJournalError("Worker response journal has an unsupported identity or schema")
+
+    def purge_jobs(self, job_ids: list[str]) -> dict[str, int]:
+        """Purge worker calls linked to known PostgreSQL jobs for this database."""
+        deleted = {"calls": 0, "outcomes": 0}
+        if not job_ids or not self.path.exists():
+            return deleted
+        if not self.database_identity:
+            raise ResponseJournalError("Worker response journal database identity is required for erasure")
+        with self._connect(write=True) as connection, journal_erasure(connection, deleted):
+            for start in range(0, len(job_ids), 500):
+                batch = job_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                predicate = f"database_identity=? AND job_id IN ({placeholders})"
+                values = (self.database_identity, *batch)
+                deleted["outcomes"] += connection.execute(
+                    f"DELETE FROM outcomes WHERE call_id IN (SELECT call_id FROM calls WHERE {predicate})",
+                    values).rowcount
+                deleted["calls"] += connection.execute(f"DELETE FROM calls WHERE {predicate}", values).rowcount
+        return deleted
 
     def prepare(self, *, job_id: str, worker_id: str, purpose: str, call_index: int) -> str:
         if (not all(isinstance(value, str) and value and len(value) <= 200

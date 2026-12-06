@@ -1,6 +1,7 @@
 """Topic labels must survive the child-safe API projection and memory views."""
 import copy
 
+from local_app.personal_graph_contract import personal_graph_snapshot_fingerprint
 from tests.test_ui_acceptance import _login, expect, ui_server
 
 
@@ -45,7 +46,14 @@ def test_teacher_sees_distinct_catalog_and_general_topic_memory_labels(chromium,
         {"version_id": "subject", "topic_id": "math", "method": "tail", "created_at": "2026-10-18"},
     ]}
     original = copy.deepcopy(payload)
-    monkeypatch.setattr(ui_server.store, "get_learner_memory", lambda *args: payload)
+
+    def get_memory(learner_id, topic_id=None, *, include_personal_graph_snapshot=False):
+        if include_personal_graph_snapshot:
+            return {**payload, "personal_graph_sources": [],
+                    "personal_graph_snapshot_fingerprint": personal_graph_snapshot_fingerprint([])}
+        return payload
+
+    monkeypatch.setattr(ui_server.store, "get_learner_memory", get_memory)
     page = chromium.new_page(viewport={"width": 1365, "height": 900})
     try:
         page.route("**/learners/*/next-step", lambda route: route.fulfill(status=202, json={"job_id": "named-step", "status": "pending"}))
@@ -64,7 +72,7 @@ def test_teacher_sees_distinct_catalog_and_general_topic_memory_labels(chromium,
         page.locator("#memory-history .memory-sources summary").click()
         expect(page.locator("#memory-history .memory-source")).to_contain_text(TITLE)
         expect(page.locator("#memory-history .memory-source")).to_contain_text("ну вроде")
-        page.get_by_label("Тема", exact=True).select_option(TOPIC)
+        page.locator("#topic-select").select_option(TOPIC)
         page.get_by_role("button", name="Предложить следующий шаг").click()
         expect(page.locator("#next-step-result")).to_contain_text(TITLE)
         expect(page.locator("#next-step-result")).to_contain_text("Задать один уточняющий вопрос.")

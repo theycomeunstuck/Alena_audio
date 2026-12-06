@@ -99,8 +99,8 @@ def test_preference_remove_matches_by_normalized_value():
     result = replay_personal_changes(PROFILE, [
         event("e1", "preference", "add", "работает с примерами"),
         event("e2", "preference", "update", "работает с примерами на доске")])
-    # `update` is add-if-absent by the documented round-1 semantics: it brings
-    # in the new wording; withdrawing the old wording is a `remove` event.
+    # Neither wording names a known preference topic, so `update` replaces
+    # nothing here and only brings in the new wording.
     values = [item["value"] for item in result["preferences"]]
     assert values == ["короткие", "работает с примерами", "работает с примерами на доске"]
     assert result["preferences"][-1]["name"] == "stated_preference"

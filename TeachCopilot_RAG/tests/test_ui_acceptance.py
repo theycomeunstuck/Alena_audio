@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -407,15 +408,10 @@ def _install_pipeline_stubs(monkeypatch):
     return calls
 
 
-@pytest.fixture
-def ui_server(monkeypatch):
+@contextmanager
+def serve_ui(app):
     import uvicorn
 
-    calls = _install_pipeline_stubs(monkeypatch)
-    store = BrowserStore()
-    rag = BrowserRag()
-    settings = SimpleNamespace(session_hours=2, rag_limit=3, database_url="postgresql://local-ui-test/unused", autonomous_division_enabled=True)
-    app = create_app(settings=settings, store=store, runtime=BrowserRuntime(), rag_service=rag)
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", access_log=False)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -429,10 +425,21 @@ def ui_server(monkeypatch):
         pytest.fail("local API test server did not start")
     port = server.servers[0].sockets[0].getsockname()[1]
     try:
-        yield SimpleNamespace(base_url=f"http://127.0.0.1:{port}", store=store, rag=rag, calls=calls)
+        yield f"http://127.0.0.1:{port}"
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def ui_server(monkeypatch):
+    calls = _install_pipeline_stubs(monkeypatch)
+    store = BrowserStore()
+    rag = BrowserRag()
+    settings = SimpleNamespace(session_hours=2, rag_limit=3, database_url="postgresql://local-ui-test/unused", autonomous_division_enabled=True)
+    app = create_app(settings=settings, store=store, runtime=BrowserRuntime(), rag_service=rag)
+    with serve_ui(app) as base_url:
+        yield SimpleNamespace(base_url=base_url, store=store, rag=rag, calls=calls)
 
 
 def _screenshot(page, filename: str):
@@ -465,7 +472,7 @@ def test_teacher_can_review_task_record_observation_and_confirm_proposal(chromiu
     expect(page.locator("#zone-map h3").nth(3)).to_have_text("Нужно проверить")
     _screenshot(page, "teacher-dashboard.png")
 
-    topic_select = page.get_by_label("Тема", exact=True)
+    topic_select = page.locator("#topic-select")
     topic_select.select_option("math.g4.fractions.numerator_denominator")
     page.get_by_label("Как подготовить").select_option("generated")
     page.get_by_label("Заданий в черновике").select_option("1")
@@ -600,8 +607,11 @@ def test_teacher_memory_recommendation_shows_sources_and_passes_saved_id_to_desi
     page.get_by_role("button", name="Подтвердить память для помощника").click()
     expect(page.locator("#memory-history")).to_contain_text("подтверждена")
     assert approved == [{"expected_revision": 1, "interest_candidate_ids": []}]
-    page.get_by_label("Тема", exact=True).select_option("math.g4.fractions.numerator_denominator")
-    expect(page.get_by_label("Способ памяти")).to_have_value("tail")
+    page.locator("#topic-select").select_option("math.g4.fractions.numerator_denominator")
+    method = page.get_by_label("Способ памяти")
+    expect(method).to_have_value("personal_memory")
+    method.select_option("tail")
+    expect(method).to_have_value("tail")
     page.get_by_role("button", name="Предложить следующий шаг").click()
     result = page.locator("#next-step-result")
     expect(result).to_contain_text("Предложить одну самостоятельную попытку.")
@@ -788,7 +798,7 @@ def test_same_tab_teacher_to_student_switch_clears_teacher_draft_and_roster(chro
     _login(page, ui_server.base_url, "teacher.ui@example.test")
     expect(page.locator("#learner-list .learner-item")).to_have_count(6)
 
-    page.get_by_label("Тема", exact=True).select_option("math.g4.fractions.numerator_denominator")
+    page.locator("#topic-select").select_option("math.g4.fractions.numerator_denominator")
     page.get_by_label("Как подготовить").select_option("generated")
     page.get_by_label("Заданий в черновике").select_option("1")
     with page.expect_response(lambda response: response.url.endswith("/task/design")) as task_response:

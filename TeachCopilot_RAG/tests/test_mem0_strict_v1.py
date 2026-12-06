@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 import pytest
 
+pytest.importorskip("research_memory.personal_memory_lab.mem0_strict_v1")
+
 from research_memory.personal_memory_lab.mem0_strict_v1 import (StrictMem0LLM, validate_extraction,
     WriteLatch, guard_mem0_writes, UncertainMem0Write)
 from research_memory.personal_memory_lab.backends import Mem0Adapter

@@ -154,7 +154,7 @@ def graph_cycle(graph_store, tmp_path_factory):
     store = graph_store
     base = Settings.from_env()
     settings = replace(base, database_url=str(store.dsn), context_tokens=max(base.context_tokens, 16384),
-                       experimental_personal_graph_enabled=True)
+                       experimental_personal_graph_enabled=True, memory_graph_channel=True)
     runtime = RecordingRuntime(settings)
     teacher = store.create_account("live-graph-teacher@synthetic.test", "Teacher",
                                    hash_password(PASSWORD), "teacher")

@@ -5,7 +5,7 @@ Set-Location -LiteralPath $taskRoot
 New-Item -ItemType Directory -Path '.local' -Force | Out-Null
 if (-not (Test-Path -LiteralPath '.local.env')) {
     $taskPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
-    @("POSTGRES_PASSWORD=$taskPassword", "DATABASE_URL=postgresql://teachcopilot:${taskPassword}@127.0.0.1:5434/teachcopilot_local", 'OLLAMA_URL=http://127.0.0.1:11435', 'LOCAL_CHAT_MODEL=gemma4:12b', 'LOCAL_EMBEDDING_MODEL=bge-m3', 'LOCAL_CONTEXT_TOKENS=8192', 'OLLAMA_NO_CLOUD=1') | Set-Content -LiteralPath '.local.env' -Encoding utf8
+    @("POSTGRES_PASSWORD=$taskPassword", "DATABASE_URL=postgresql://teachcopilot:${taskPassword}@127.0.0.1:5434/teachcopilot_local", 'OLLAMA_URL=http://127.0.0.1:11435', 'LOCAL_CHAT_MODEL=gemma4:12b', 'LOCAL_EMBEDDING_MODEL=bge-m3', 'LOCAL_CONTEXT_TOKENS=16384', 'OLLAMA_NO_CLOUD=1') | Set-Content -LiteralPath '.local.env' -Encoding utf8
 }
 if (-not (Test-Path -LiteralPath '.venv-local\Scripts\python.exe')) { uv venv --python 3.12 .venv-local }
 uv pip install --python '.venv-local\Scripts\python.exe' -r requirements-local.lock.txt
@@ -25,7 +25,7 @@ if ($DownloadRuntime) {
 if (-not $SkipModels) {
     $env:OLLAMA_HOST = '127.0.0.1:11435'
     $env:OLLAMA_NO_CLOUD = '1'
-    $env:OLLAMA_CONTEXT_LENGTH = '8192'
+    if (-not $env:OLLAMA_CONTEXT_LENGTH) { $env:OLLAMA_CONTEXT_LENGTH = '16384' }
     $taskRuntime = Join-Path $taskRoot '.local\ollama\ollama.exe'
     if (-not (Test-Path -LiteralPath $taskRuntime)) { $taskRuntime = (Get-Command ollama).Source }
     try { $null = Invoke-RestMethod 'http://127.0.0.1:11435/api/version' -TimeoutSec 2 }
@@ -46,8 +46,17 @@ if (-not $SkipModels) {
             throw "$Label download failed (exit $($taskPull.ExitCode)). See $taskStderr. $taskErrorText"
         }
     }
-    Invoke-LocalModelPull 'bge-m3' 'Embedding model'
-    Invoke-LocalModelPull 'gemma4:12b' 'Chat model'
+    # Pull whatever .local.env selects (see .local.env.example for the roles).
+    function Get-LocalSetting([string]$Name, [string]$Default) {
+        $taskLine = Get-Content -LiteralPath '.local.env' -Encoding utf8 | Where-Object { $_ -match "^\s*$Name\s*=" } | Select-Object -Last 1
+        if ($taskLine) { $taskValue = ($taskLine -split '=', 2)[1].Trim().Trim('"', "'") } else { $taskValue = '' }
+        if ($taskValue) { $taskValue } else { $Default }
+    }
+    $taskChatModel = Get-LocalSetting 'LOCAL_CHAT_MODEL' 'gemma4:12b'
+    Invoke-LocalModelPull (Get-LocalSetting 'LOCAL_EMBEDDING_MODEL' 'bge-m3') 'Embedding model'
+    Invoke-LocalModelPull $taskChatModel 'Chat model'
+    $taskMemoryModel = Get-LocalSetting 'LOCAL_MEMORY_MODEL' $taskChatModel
+    if ($taskMemoryModel -ne $taskChatModel) { Invoke-LocalModelPull $taskMemoryModel 'Memory model' }
     & '.venv-local\Scripts\python.exe' scripts/index_local.py
     if ($LASTEXITCODE -ne 0) { throw 'Index construction failed.' }
 }

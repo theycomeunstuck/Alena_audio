@@ -54,6 +54,9 @@ def build_parser():
     p=argparse.ArgumentParser(description="Local TeachCopilot database management")
     sub=p.add_subparsers(dest="command",required=True)
     m=sub.add_parser("migrate"); dsn_arg(m)
+    purges=sub.add_parser("retry-memory-erasure", help="Retry pending journal and graph erasures")
+    dsn_arg(purges)
+    purges.add_argument("--learner-id")
     i=sub.add_parser("import"); dsn_arg(i); i.add_argument("--repo-root",type=Path,default=ROOT.parent)
     b=sub.add_parser("bootstrap"); dsn_arg(b); b.add_argument("--email",required=True); b.add_argument("--display-name",required=True); b.add_argument("--password-stdin",action="store_true",help="read password from stdin")
     e=sub.add_parser("export"); dsn_arg(e); e.add_argument("--out",type=Path,required=True)
@@ -82,6 +85,11 @@ def run(args=None):
     store=Store(a.dsn)
     if a.command=="migrate":
         print(json.dumps({"migrations_applied":store.migrate()})); return 0
+    if a.command=="retry-memory-erasure":
+        from local_app.memory_erasure import retry_memory_erasure
+        result = retry_memory_erasure(store, Settings.from_env(), a.learner_id)
+        print(json.dumps(result))
+        return int(any(component["status"] == "failed" for component in result.values()))
     if a.command=="import":
         store.migrate(); print(json.dumps(store.import_repository(a.repo_root),ensure_ascii=False)); return 0
     if a.command=="bootstrap":

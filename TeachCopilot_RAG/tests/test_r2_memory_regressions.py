@@ -159,7 +159,7 @@ class RecordingModelCall:
                 "category": "interest", "operation": "add", "value": "хомяки",
                 "scope": "durable", "explicit_durable": True,
                 "source_id": source_ids[0],
-                "evidence_text": "хомяк"}],
+                "evidence_text": "У меня есть хомяк"}],
                 "candidates": []}, ensure_ascii=False)
         raise AssertionError(f"unexpected purpose {purpose}")
 

@@ -3,7 +3,7 @@
   const API = '';
   const tokenKey = 'teachcopilot.session';
   const greeting = 'Привет! Расскажи, что разбираете, и я помогу найти следующий шаг.';
-  const state = { token: sessionStorage.getItem(tokenKey), account: null, profile: {}, features: {}, learners: [], learnerId: null, dashboard: null, topics: [], task: null, proposal: null, revision: null, chatByLearner: new Map(), nextStepsByLearner: new Map(), learningSessionsByLearner: new Map(), pendingMessages: new Map(), chatTopicsByLearnerSubject: new Map(), memoryCorrectionJobs: new Map(), memoryViewRevision: 0, viewRevision: 0 };
+  const state = { token: sessionStorage.getItem(tokenKey), account: null, profile: {}, features: {}, learners: [], learnerId: null, dashboard: null, topics: [], task: null, proposal: null, revision: null, chatByLearner: new Map(), nextStepsByLearner: new Map(), learningSessionsByLearner: new Map(), pendingMessages: new Map(), chatTopicsByLearnerSubject: new Map(), memoryCorrectionJobs: new Map(), memoryChanges: null, memoryViewRevision: 0, viewRevision: 0 };
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const el = (tag, cls, value) => { const node = document.createElement(tag); if (cls) node.className = cls; if (value !== undefined) node.textContent = value; return node; };
@@ -23,13 +23,15 @@
   const dailyCheckins = new Map();
   let checkinObserver = null;
   let learningArchive = null;
+  let lessonProcessingRequest = null;
+  let catalogRequest;
   let guidedViewRevision = 0;
   let chatReturnAttempt = null;
   const guidedTopic = 'math.g4.numbers.division_by_1_2_digit';
   const guidedTopicTitle = 'Деление на однозначное и двузначное число';
   const autonomousProtocol = 'autonomous-division-v1';
 
-  async function request(path, options = {}) {
+  async function request(path, { responseType, ...options } = {}) {
     const requestToken = state.token;
     const headers = new Headers(options.headers || {});
     if (requestToken) headers.set('Authorization', `Bearer ${requestToken}`);
@@ -38,6 +40,7 @@
     try { response = await fetch(`${API}${path}`, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) }); }
     catch { throw new Error('Нет связи с локальным сервером. Проверьте, что приложение запущено.'); }
     if (response.status === 401 && requestToken && requestToken === state.token) { signOutLocal(); showLogin('Сеанс завершён. Войдите снова.'); throw new Error('Сеанс завершён. Войдите снова.'); }
+    if (response.ok && responseType === 'blob') return response.blob();
     let data = {};
     try { data = await response.json(); } catch { /* empty response */ }
     if (!response.ok) {
@@ -61,6 +64,7 @@
   function signOutLocal() {
     guidedContexts.clear(); autonomousContexts.clear(); sessionRecovery.clear(); sessionClosures.clear(); guidedViewRevision++; chatReturnAttempt = null;
     resetLearningArchive();
+    resetMemoryReview();
     conversationViews.clear(); ownArchiveViews.clear(); dailyCheckins.clear(); checkinObserver?.disconnect();
     $('#daily-checkin').hidden = true; $('#daily-checkin-answer').value = '';
     $('#conversation-memory-section').hidden = true; $('#conversation-memory-cards').replaceChildren();
@@ -109,7 +113,7 @@
       $('#learner-filter').hidden = state.account.role === 'student';
       $('#edit-profile').hidden = state.account.role !== 'teacher';
       await loadLearners();
-      loadCatalog().catch(err => toast(errorText(err)));
+      catalogRequest = loadCatalog().catch(err => toast(errorText(err)));
     } catch (error) { showLogin(errorText(error)); }
   }
   async function loadLearners() {
@@ -154,6 +158,7 @@
     if (state.learnerId !== id) resetLearningAction();
     state.learnerId = id; state.dashboard = null; state.task = null; state.proposal = null; renderRoster();
     resetLearningArchive();
+    resetMemoryReview();
     if (state.account?.role === 'student') { renderChatHistory(id); restoreLearningSession(); loadAssignments(); }
     renderNextStep(); $('#memory-history').replaceChildren(); $('#memory-summaries').replaceChildren(); $('#memory-status').textContent = '';
     $('#memory-diagnostics-section').hidden = true; $('#memory-diagnostics-index').replaceChildren(); $('#memory-diagnostics-results').replaceChildren(); $('#memory-diagnostics-status').textContent = '';
@@ -695,15 +700,19 @@
     const view = {}; conversationViews.set(learnerId, view);
     const current = () => token === state.token && revision === state.viewRevision && learnerId === state.learnerId && conversationViews.get(learnerId) === view;
     $('#conversation-memory-section').hidden = false;
+    if (state.features.conversation_memory_in_responses === false) {
+      // Summaries are derived memory and stay off; the full history below keeps working.
+      $('#conversation-memory-cards').replaceChildren();
+      $('#conversation-memory-status').textContent = 'История сохраняется и доступна тебе. Память выключена – сводки не составляются, из переписки помощник учитывает только текущее сообщение.';
+      return;
+    }
     $('#conversation-memory-status').textContent = 'Обновляем память твоих бесед…';
     try {
       const data = await request(`/learners/${encodeURIComponent(learnerId)}/conversation-memory`);
       if (!current()) return;
       view.hierarchy = data.hierarchy || data;
       renderConversationMemory(view.hierarchy);
-      $('#conversation-memory-status').textContent = state.features.conversation_memory_in_responses === false
-        ? 'История сохраняется и доступна тебе. Память в ответах выключена – из переписки помощник учитывает только текущее сообщение.'
-        : `Беседы объединяются по учебным дням (${view.hierarchy.learning_timezone || 'Asia/Tomsk'}). Часовой пояс отображения: ${displayTimezone()}.`;
+      $('#conversation-memory-status').textContent = `Беседы объединяются по учебным дням (${view.hierarchy.learning_timezone || 'Asia/Tomsk'}). Часовой пояс отображения: ${displayTimezone()}.`;
     } catch (error) { if (current()) $('#conversation-memory-status').textContent = `Не удалось обновить память бесед. ${errorText(error)} Обычный чат остаётся доступен.`; }
   }
   function currentDailyCheckin(view) {
@@ -799,6 +808,13 @@
       sessions.forEach(session => {
         const group = el('section', 'memory-summary-session');
         group.append(el('h4', '', `${dateLabel(session.completed_at)} · ${topicTitle(session)}`));
+        if (session.learning_session_id) {
+          const button = el('button', 'text-button', 'Итоги занятия');
+          button.type = 'button';
+          button.setAttribute('aria-controls', 'lesson-processing-panel');
+          button.addEventListener('click', () => busy(button, () => showLessonProcessing(session.learning_session_id)));
+          group.append(button);
+        }
         const facts = Array.isArray(session.facts) ? session.facts : [];
         if (!facts.length) group.append(el('p', 'review-note', 'Отобранных наблюдений нет.'));
         facts.forEach(fact => {
@@ -1183,6 +1199,11 @@
     if (!learnerId || state.account?.role !== 'teacher') return;
     const current = () => token === state.token && revision === state.viewRevision && learnerId === state.learnerId && state.account?.role === 'teacher';
     $('#memory-diagnostics-section').hidden = false;
+    if (state.features.personal_memory === false) {
+      $('#memory-diagnostics-index').replaceChildren();
+      $('#memory-diagnostics-status').textContent = 'Память выключена – диагностика недоступна.';
+      return;
+    }
     $('#memory-diagnostics-status').textContent = 'Загружаем статус памяти и графового индекса…';
     try {
       const data = await request(`/learners/${encodeURIComponent(learnerId)}/memory/diagnostics/index`);
@@ -2354,60 +2375,226 @@
     $('#lesson-assign-status').textContent = `Задание выдано (ревизия урока ${assigned.lesson_revision}), ${statusLabel}. Ученик увидит его в списке «Задания от учителя» и начнёт своё занятие.`;
   }
 
-  function changeActions(change) {
-    const row = el('div', 'memory-change-item');
-    const value = typeof change.value === 'string' ? change.value : JSON.stringify(change.value);
-    const titles = { personal_change: 'Автоматическое личное изменение', academic_candidate: 'Учебная гипотеза – требует подтверждения' };
-    row.append(el('strong', '', `${titles[change.kind] || change.kind}: ${change.category || ''}`));
-    row.append(el('p', '', value));
-    const meta = el('p', 'change-meta', `Статус: ${change.status || '—'}${change.scope ? ` · область: ${change.scope}` : ''}`);
-    row.append(meta);
-    const actions = el('div', 'memory-change-actions');
-    const possible = change.kind === 'academic_candidate'
-      ? (change.status === 'pending' ? [['accept', 'Принять'], ['reject', 'Отклонить']] : [])
-      : (change.status === 'applied' ? [['revert', 'Откатить']] : change.status === 'pending' ? [['accept', 'Принять'], ['reject', 'Отклонить']] : []);
-    possible.forEach(([action, label]) => {
-      const button = el('button', 'text-button', label);
-      button.addEventListener('click', () => busy(button, () => reviewChange(change, action)));
-      actions.append(button);
+  function resetMemoryReview() {
+    state.memoryChanges = null;
+    lessonProcessingRequest = null;
+    $('#memory-changes-list').replaceChildren();
+    $('#memory-changes-status').textContent = '';
+    $('#lesson-processing-panel').hidden = true;
+    $('#lesson-processing-status').textContent = '';
+    $('#lesson-summary-text').textContent = '';
+    $('#lesson-provenance').textContent = '';
+    $('#lesson-processing-changes').replaceChildren();
+  }
+
+  const quotePreviewChars = 200;
+  function renderChangeEvidence(changes, linkToSession) {
+    const box = el('div', 'memory-change-evidence');
+    const seen = new Set();
+    for (const change of changes) {
+      const evidence = Array.isArray(change.evidence) ? change.evidence : [];
+      const refs = (Array.isArray(change.source_refs) ? change.source_refs : []).filter(ref => ref?.source_id);
+      for (const item of refs.length ? refs : evidence) {
+        // Older personal changes kept the quote only in their evidence list.
+        const text = item.text || evidence.find(entry => entry.source_id === item.source_id)?.text;
+        const author = { student: 'Ученик', teacher: 'Учитель' }[item.author_role] || 'Источник';
+        const key = JSON.stringify([item.source_id, author, text]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const quote = text ? `«${text.length > quotePreviewChars ? `${text.slice(0, quotePreviewChars)}…` : text}»` : 'цитата не сохранена';
+        box.append(el('blockquote', '', `${author}: ${quote}`));
+      }
+    }
+    if (!seen.size) box.append(el('p', 'change-meta', 'Цитата не сохранена.'));
+    const sessionId = changes.find(change => change.session_id)?.session_id;
+    if (linkToSession && sessionId) {
+      // A link, not a button: it only navigates, and stays usable while a decision is saved.
+      const link = el('a', 'text-button', 'Открыть итоги занятия');
+      link.href = '#lesson-processing-panel';
+      link.addEventListener('click', event => { event.preventDefault(); showLessonProcessing(sessionId); });
+      box.append(link);
+    }
+    return box;
+  }
+
+  function groupMemoryChanges(items) {
+    const groups = [], replacements = new Map();
+    for (const change of items) {
+      if (change.reverts_id) continue;
+      if (!change.replacement_id) {
+        groups.push([change]);
+        continue;
+      }
+      const key = JSON.stringify([change.run_id, change.replacement_id]);
+      if (!replacements.has(key)) {
+        const group = [];
+        groups.push(group);
+        replacements.set(key, group);
+      }
+      replacements.get(key).push(change);
+    }
+    return groups.flatMap(group => {
+      const hasRemoval = group.some(change => change.operation === 'remove');
+      const hasAddition = group.some(change => change.operation === 'add' || change.operation === 'update');
+      return hasRemoval && hasAddition ? [group] : group.map(change => [change]);
     });
-    if (possible.length) row.append(actions);
+  }
+
+  function renderMemoryChange(changes, listing) {
+    const change = changes.find(item => item.status === 'needs_review') ||
+      changes.find(item => item.status !== 'reverted') || changes[0];
+    const row = el('div', 'memory-change-item');
+    if (change.kind === 'academic_candidate') {
+      const labels = { error_pattern: 'Типичная ошибка', knowledge_observation: 'Наблюдение', learning_goal: 'Цель' };
+      const value = change.proposed_value || {};
+      const content = { error_pattern: [value.error_tag, value.note], knowledge_observation: [value.note], learning_goal: [value.goal] };
+      const text = content[change.category]?.filter(Boolean).join(' · ');
+      row.append(el('strong', '', `Учебная гипотеза · ${labels[change.category] || change.category}`),
+        el('p', '', text || 'Текст гипотезы не сохранён.'));
+      if (value.topic_id) {
+        const catalogTopic = topicById(value.topic_id);
+        const topic = el('p', 'change-meta', topicTitle(catalogTopic || value));
+        if (!catalogTopic) catalogRequest?.then(() => { topic.textContent = topicTitle(topicById(value.topic_id) || value); });
+        row.append(topic);
+      }
+    } else {
+      const labels = { add: 'добавлено', remove: 'убрано', update: 'заменено' };
+      let text = `${labels[change.operation] || change.operation}: ${change.value}`;
+      if (changes.length > 1) {
+        const removed = changes.filter(item => item.operation === 'remove').map(item => item.value).join(', ');
+        const added = changes.filter(item => item.operation !== 'remove').map(item => item.value).join(', ');
+        text = `заменено: ${removed} → ${added}`;
+      }
+      row.append(el('strong', '', `Автоматическое личное изменение: ${change.category}`), el('p', '', text));
+    }
+    const status = change.status === 'reverted' ? 'откат выполнен' : change.status || '–';
+    const meta = el('p', 'change-meta', `Статус: ${status}${change.scope ? ` · область: ${change.scope}` : ''}`);
+    if (change.reverted_by) meta.append(` · ${change.reverted_by_name || change.reverted_by}`);
+    if (change.reverted_at) {
+      const time = el('time', '', formatDisplayDate(change.reverted_at, { year: 'numeric', hour: '2-digit', minute: '2-digit' }));
+      time.dateTime = change.reverted_at;
+      meta.append(' · ', time);
+    }
+    row.append(meta, renderChangeEvidence(changes, !!listing));
+    if (!listing) return row;
+    const actions = el('div', 'memory-change-actions');
+    const labels = { accept: 'Принять', reject: 'Отклонить', revert: 'Откатить' };
+    for (const [action, label] of Object.entries(labels)) {
+      const target = changes.find(item => item.eligible_actions?.includes(action));
+      if (!target) continue;
+      const button = el('button', 'text-button', label);
+      button.type = 'button';
+      button.addEventListener('click', () => busy(button, () => reviewChange(target, action, listing)));
+      actions.append(button);
+    }
+    if (actions.children.length) row.append(actions);
     return row;
   }
 
-  async function loadMemoryChanges() {
-    const learnerId = state.learnerId;
-    $('#memory-changes-status').textContent = 'Загрузка…';
-    const data = await request(`/learners/${encodeURIComponent(learnerId)}/memory-changes`);
-    const root = $('#memory-changes-list'); root.replaceChildren();
-    const items = Array.isArray(data.items) ? data.items : [];
-    if (!items.length) { $('#memory-changes-status').textContent = 'Автоматических изменений пока нет.'; return; }
-    items.forEach(change => root.append(changeActions(change)));
-    $('#memory-changes-status').textContent = `Изменений: ${items.length}. Ревизия списка: ${data.revision ?? '—'}.`;
+  async function loadMemoryChanges(message = '') {
+    const { learnerId } = state;
+    if (!learnerId || state.account?.role !== 'teacher' || state.memoryChanges?.reviewing) return;
+    const listing = { revision: null };
+    state.memoryChanges = listing;
+    const root = $('#memory-changes-list'), status = $('#memory-changes-status');
+    root.replaceChildren();
+    status.textContent = `${message}Загрузка…`;
+    try {
+      const data = await request(`/learners/${encodeURIComponent(learnerId)}/memory-changes`);
+      if (state.memoryChanges !== listing) return;
+      listing.revision = data.revision;
+      const groups = groupMemoryChanges(Array.isArray(data.items) ? data.items : []);
+      root.replaceChildren(...groups.map(group => renderMemoryChange(group, listing)));
+      status.textContent = message + (groups.length
+        ? `Изменений: ${groups.length}. Ревизия списка: ${listing.revision ?? '–'}.`
+        : 'Автоматических изменений пока нет.');
+    } catch (error) {
+      if (state.memoryChanges === listing) status.textContent = message + errorText(error);
+    }
   }
 
-  async function reviewChange(change, action) {
-    const learnerId = state.learnerId;
-    const data = await request(`/learners/${encodeURIComponent(learnerId)}/memory-changes/review`, { method: 'POST', body: { expected_revision: change.list_revision ?? change.revision, actions: [{ id: change.change_id || change.id, action }], request_id: crypto.randomUUID() } });
-    toast('Решение записано.');
-    await loadMemoryChanges();
-    return data;
+  async function reviewChange(change, action, listing) {
+    if (state.memoryChanges !== listing || listing.reviewing || !Number.isInteger(listing.revision)) return;
+    const { learnerId } = state;
+    const buttons = $$('#memory-changes-list button:not(:disabled)');
+    buttons.forEach(button => { button.disabled = true; });
+    listing.reviewing = true;
+    let message = '';
+    try {
+      await request(`/learners/${encodeURIComponent(learnerId)}/memory-changes/review`, {
+        method: 'POST', body: {
+          expected_revision: listing.revision,
+          actions: [{ id: change.candidate_id ?? change.change_id, action }],
+          request_id: crypto.randomUUID(),
+        },
+      });
+      if (state.memoryChanges === listing) toast('Решение записано.');
+    } catch (error) {
+      if (state.memoryChanges !== listing) return;
+      if (error.status !== 409) throw error;
+      message = 'Список изменился, обновите решение. ';
+    } finally {
+      listing.reviewing = false;
+      buttons.forEach(button => { button.disabled = false; });
+    }
+    if (state.memoryChanges === listing) await loadMemoryChanges(message);
   }
 
   async function showLessonProcessing(sessionId) {
-    const learnerId = state.learnerId;
+    const { learnerId } = state;
+    const attempt = {};
+    lessonProcessingRequest = attempt;
     const panel = $('#lesson-processing-panel');
-    const data = await request(`/learners/${encodeURIComponent(learnerId)}/learning-sessions/${encodeURIComponent(sessionId)}/processing-result`);
+    const status = $('#lesson-processing-status'), summaryText = $('#lesson-summary-text');
+    const provenanceNote = $('#lesson-provenance'), changes = $('#lesson-processing-changes');
+    status.textContent = 'Загрузка…';
+    summaryText.textContent = provenanceNote.textContent = '';
+    changes.replaceChildren();
     panel.hidden = false;
-    const statusText = { completed: 'Обработка завершена.', partial: 'Обработка завершена частично – часть материалов не учтена.', failed: 'Обработка не удалась. Сообщение сохранено, повторите обработку позже.', pending: 'Обработка ещё выполняется или не начата.' };
-    $('#lesson-processing-status').textContent = statusText[data.status] || `Статус: ${data.status || '—'}`;
+    panel.focus();
+    let data;
+    try {
+      data = await request(`/learners/${encodeURIComponent(learnerId)}/learning-sessions/${encodeURIComponent(sessionId)}/processing-result`);
+    } catch (error) {
+      if (lessonProcessingRequest === attempt) status.textContent = errorText(error);
+      return;
+    }
+    if (lessonProcessingRequest !== attempt) return;
+    const statusText = { completed: 'Обработка завершена.', partial: 'Обработка завершена частично – часть материалов не учтена.', failed: 'Обработка не удалась. Сообщение сохранено, повторите обработку позже.', pending: 'Обработка ещё выполняется.', unavailable: 'Итоги занятия пока недоступны.' };
+    status.textContent = statusText[data.status] || `Статус: ${data.status || '–'}`;
     const summary = data.summary || {};
-    $('#lesson-summary-text').textContent = summary.text || '(итогов пока нет)';
+    summaryText.textContent = summary.text || '(итогов пока нет)';
     const provenance = [];
     if (summary.source_refs?.length) provenance.push(`Источники итогов: ${summary.source_refs.length}.`);
     if (Array.isArray(summary.coverage?.omitted) && summary.coverage.omitted.length) provenance.push(`Пропущенные фрагменты: ${summary.coverage.omitted.length}.`);
     if (Array.isArray(data.warnings) && data.warnings.length) provenance.push(`Предупреждения: ${data.warnings.length}.`);
-    $('#lesson-provenance').textContent = provenance.join(' ') || '';
+    provenanceNote.textContent = provenance.join(' ');
+    for (const [kind, items] of [['personal_change', data.personal_changes], ['academic_candidate', data.academic_candidates]]) {
+      changes.append(...(items || []).map(item => renderMemoryChange([{ ...item, kind }])));
+    }
+  }
+
+  async function downloadLearnerHistory() {
+    const { learnerId, viewRevision } = state;
+    if (!learnerId || state.account?.role !== 'teacher') return;
+    let blob;
+    try {
+      blob = await request(`/learners/${encodeURIComponent(learnerId)}/history/export?format=md`, { responseType: 'blob' });
+    } catch (error) {
+      if (viewRevision !== state.viewRevision) return;
+      if (error.status !== 404) throw error;
+      toast('Скачивание истории пока недоступно.');
+      return;
+    }
+    if (viewRevision !== state.viewRevision) return;
+    const link = el('a');
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.download = `learner-history-${learnerId}.md`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   async function refreshGuidedLessonState() {
@@ -2432,6 +2619,7 @@
   $('#confirm-lesson').addEventListener('click', () => busy($('#confirm-lesson'), confirmLesson));
   $('#assign-lesson').addEventListener('click', () => busy($('#assign-lesson'), assignLesson));
   $('#refresh-memory-changes').addEventListener('click', () => busy($('#refresh-memory-changes'), loadMemoryChanges));
+  $('#download-learner-history').addEventListener('click', () => busy($('#download-learner-history'), downloadLearnerHistory));
   $('#show-lesson-summary').addEventListener('click', () => busy($('#show-lesson-summary'), async () => {
     const session = state.learningSessionsByLearner.get(state.learnerId);
     if (!session?.learning_session_id) { toast('Сначала начните занятие.'); return; }

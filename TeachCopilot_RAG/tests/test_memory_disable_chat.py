@@ -51,7 +51,8 @@ def test_disabled_memory_does_not_forward_prior_messages_or_archive_but_still_re
     assert store.history[0]["content"] == "PREVIOUS PRIVATE CONVERSATION"
     assert store.reservations["request-1"]["status"] == "completed"
     assert response.json()["memory_version_id"] is None
-    assert refreshes == [(store, "learner-a", "student-a", {"context_budget_bytes": 6000})]
+    # The switch also stops the derived conversation summaries.
+    assert refreshes == []
 
 
 @pytest.mark.parametrize("method", ["personal_memory", "personal_graph"])

@@ -756,7 +756,9 @@ class ApplicationModel:
         if runtime.context_tokens not in (16384, 32768):
             raise ValueError("personal graph requires a 16k or 32k model context")
         if settings.chat_model != "gemma4:12b" or settings.embedding_model.split(":")[0] != "bge-m3":
-            raise ValueError("personal graph requires local Gemma and BGE-M3")
+            raise ValueError("personal graph requires local Gemma and BGE-M3: set LOCAL_CHAT_MODEL=gemma4:12b "
+                             "and LOCAL_EMBEDDING_MODEL=bge-m3 in .local.env, or turn the experimental "
+                             "graph off (LOCAL_EXPERIMENTAL_PERSONAL_GRAPH=0)")
         endpoint = urlsplit(settings.ollama_url)
         if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}
                 or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
@@ -838,7 +840,8 @@ async def graph_channel_source_ids(store, runtime, model, learner_id, question, 
     teacher/student replies.
     """
     settings = getattr(runtime, "settings", None)
-    if not getattr(settings, "memory_graph_channel", False):
+    if (not getattr(settings, "memory_graph_channel", False)
+            or getattr(settings, "experimental_personal_graph_enabled", None) is False):
         return {"source_ids": None, "run_id": None, "reason": "channel_disabled"}
     dsn = getattr(store, "dsn", None)
     if not dsn:
@@ -992,7 +995,9 @@ class PersonalGraphProvider:
             index = await ensure_personal_graph_index(dsn=self.store.dsn, learner_id=learner_id,
                 job_id=job["job_id"], snapshot_fingerprint=snapshot_fingerprint, lessons=lessons,
                 runtime=model, archive=archive, graph=graph, adapter=adapter,
-                config_fingerprint=config_fingerprint, current_snapshot=current_snapshot)
+                config_fingerprint=config_fingerprint, current_snapshot=current_snapshot,
+                epoch_store=self.store, memory_epoch=snapshot.get("memory_erase_epoch"),
+                purge_settings=self.runtime.settings)
             run_id = index["run_id"]
             selection_budget, memory_budget = personal_graph_budgets(self.runtime.context_tokens)
             found = await workflow.search(run_id, learner_id, question, mode="graphiti",

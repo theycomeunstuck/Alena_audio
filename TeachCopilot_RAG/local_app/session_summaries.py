@@ -16,7 +16,10 @@ import re
 from collections import defaultdict
 from datetime import date, datetime
 
+from psycopg2.errors import LockNotAvailable
 from psycopg2.extras import Json
+
+from .memory_epoch import MemoryErasedDuringProcessing, cancelled_by_erase, capture_epoch, require_epoch
 
 
 ALGORITHM = "extractive_v1"
@@ -232,16 +235,27 @@ def get_or_build_summaries(store, learner_id, *, limit=1, actor_id=None, approve
             approved_source_ids = tuple(approved_source_ids)
         except TypeError as exc:
             raise ValueError("approved_source_ids must be a collection of source IDs") from exc
-    for _ in range(3):
-        try:
-            return _get_or_build_summaries_once(store, learner_id, limit=limit, actor_id=actor_id,
-                                                approved_source_ids=approved_source_ids, topic_id=topic_id)
-        except _SnapshotChanged:
-            continue
+    try:
+        epoch = capture_epoch(store, learner_id)
+        for _ in range(3):
+            try:
+                return _get_or_build_summaries_once(store, learner_id, limit=limit, actor_id=actor_id,
+                    approved_source_ids=approved_source_ids, topic_id=topic_id, epoch=epoch)
+            except (_SnapshotChanged, LockNotAvailable):
+                continue
+    except MemoryErasedDuringProcessing:
+        return {**cancelled_by_erase(), "algorithm": ALGORITHM, "available": False,
+                "limit": limit, "count": 0, "sessions": [], "text": ""}
     raise RuntimeError("session_summary_snapshot_changed; retry the request")
 
 
-def _get_or_build_summaries_once(store, learner_id, *, limit, actor_id, approved_source_ids, topic_id):
+def summary_scope_fingerprint(*, actor_id=None, topic_id=None, allowed=None):
+    return _hash({"mode": "teacher" if allowed is None else "approved_subset",
+                  "actor_id": str(actor_id) if actor_id is not None else None,
+                  "topic_id": topic_id, "source_ids": sorted(allowed) if allowed is not None else None})
+
+
+def _get_or_build_summaries_once(store, learner_id, *, limit, actor_id, approved_source_ids, topic_id, epoch):
     if type(limit) is not int or limit not in (1, 7):
         raise ValueError("summary limit must be one or seven completed sessions")
     if not isinstance(learner_id, str) or not learner_id:
@@ -264,16 +278,12 @@ def _get_or_build_summaries_once(store, learner_id, *, limit, actor_id, approved
             raise ValueError("restricted summaries require an exact topic_id")
         allowed = set(values)
 
-    scope = _hash({"mode": "teacher" if allowed is None else "approved_subset",
-                   "actor_id": str(actor_id) if actor_id is not None else None,
-                   "topic_id": topic_id, "source_ids": sorted(allowed) if allowed is not None else None})
+    scope = summary_scope_fingerprint(actor_id=actor_id, topic_id=topic_id, allowed=allowed)
     with store._connect() as conn, conn.cursor() as cur:
-        # Optimistically validate the snapshot instead of holding the learner
-        # lock while inserting a session FK. Completion takes the session lock
-        # first, so taking those two locks in reverse order could deadlock.
         cur.execute("SELECT memory_source_revision FROM teachcopilot.learners WHERE learner_id=%s", (learner_id,))
         learner = cur.fetchone()
         if learner is None:
+            require_epoch(cur, learner_id, epoch)
             raise KeyError(learner_id)
         revision = learner["memory_source_revision"]
         where, params = ["learner_id=%s", "status='completed'"], [learner_id]
@@ -328,6 +338,20 @@ def _get_or_build_summaries_once(store, learner_id, *, limit, actor_id, approved
                     ORDER BY m.learning_session_id,s.source_order DESC,s.id DESC""", (learner_id, ids))
                 endings = {str(row["learning_session_id"]): dict(row) for row in cur.fetchall()}
 
+        prepared = []
+        for session in sessions:
+            session_id = str(session["learning_session_id"])
+            payload = _session_payload(session, sources[session_id], endings.get(session_id), allowed)
+            if payload is not None:
+                payload["text"] = _session_text(payload)
+                prepared.append((session_id, payload))
+
+        require_epoch(cur, learner_id, epoch)
+        if epoch is not None and prepared:
+            # Completion locks the session before the learner. Avoid waiting in the opposite order.
+            cur.execute("""SELECT id FROM teachcopilot.learning_sessions
+                WHERE learner_id=%s AND id=ANY(%s::uuid[]) FOR KEY SHARE NOWAIT""",
+                (learner_id, [session_id for session_id, _ in prepared]))
         cur.execute("SELECT memory_source_revision FROM teachcopilot.learners WHERE learner_id=%s", (learner_id,))
         learner = cur.fetchone()
         if learner is None:
@@ -336,12 +360,7 @@ def _get_or_build_summaries_once(store, learner_id, *, limit, actor_id, approved
             raise _SnapshotChanged()
 
         saved = []
-        for session in sessions:
-            session_id = str(session["learning_session_id"])
-            payload = _session_payload(session, sources[session_id], endings.get(session_id), allowed)
-            if payload is None:
-                continue
-            payload["text"] = _session_text(payload)
+        for session_id, payload in prepared:
             row = _save_version(cur, learner_id, "session", session_id, scope, payload["input_fingerprint"], payload)
             saved.append(_stored_payload(row))
 

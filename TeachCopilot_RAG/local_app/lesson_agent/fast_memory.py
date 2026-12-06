@@ -79,6 +79,8 @@ def _map_section(section: str, items) -> tuple[list[dict], list[dict]]:
             unit = {"topic_id": _bounded(item.get("topic_id"), 80)}
             if item.get("status"):
                 unit["status"] = _bounded(item.get("status"), 80)
+            if item.get("origin") == "teacher_accepted_candidate" and item.get("notes"):
+                unit["notes"] = _bounded(item["notes"])
             units.append(unit)
         elif section == "known_errors":
             if not isinstance(item, dict) or not item.get("error_tag"):
