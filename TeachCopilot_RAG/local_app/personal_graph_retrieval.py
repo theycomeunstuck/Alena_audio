@@ -8,6 +8,8 @@ from datetime import date
 
 import psycopg2
 
+from .memory_epoch import require_epoch
+
 
 RETRIEVAL_MODES = frozenset({"chronological", "lexical", "vector", "hybrid", "graph_hybrid"})
 VECTOR_DIMENSIONS = 1024
@@ -174,6 +176,7 @@ class SourceEmbeddingCache:
                    for value in (dsn, learner_id, model_identity)):
             raise ValueError("DSN, learner ID, and model identity are required")
         self.dsn, self.learner_id, self.model_identity = dsn, learner_id, model_identity
+        self.memory_epoch = None
         self.model_identity_digest = (model_identity if re.fullmatch(r"[0-9a-f]{64}", model_identity)
                                       else hashlib.sha256(model_identity.encode("utf-8")).hexdigest())
 
@@ -184,7 +187,8 @@ class SourceEmbeddingCache:
     def _text_hash(text):
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    def embed_many(self, texts, embedder):
+    def embed_many(self, texts, embedder, *, save_batch=None):
+        """Resolve exact texts, optionally staging validated misses for a caller's transaction."""
         if not isinstance(texts, (list, tuple)) or any(not isinstance(text, str) for text in texts):
             raise ValueError("Source texts must be strings")
         if not callable(embedder):
@@ -201,9 +205,11 @@ class SourceEmbeddingCache:
                 try:
                     vectors[text_hash] = _parse_cached_vector(raw_vector)
                 except ValueError:
-                    cur.execute("""DELETE FROM teachcopilot.personal_graph_source_embedding_cache
-                        WHERE learner_id=%s AND model_identity_digest=%s AND text_sha256=%s""",
-                                (self.learner_id, self.model_identity_digest, text_hash))
+                    if save_batch is None:
+                        require_epoch(cur, self.learner_id, self.memory_epoch)
+                        cur.execute("""DELETE FROM teachcopilot.personal_graph_source_embedding_cache
+                            WHERE learner_id=%s AND model_identity_digest=%s AND text_sha256=%s""",
+                                    (self.learner_id, self.model_identity_digest, text_hash))
         missing_hashes = list(dict.fromkeys(text_hash for text_hash in hashes if text_hash not in vectors))
         text_for_hash = {text_hash: text for text_hash, text in zip(hashes, texts)}
         for start in range(0, len(missing_hashes), 16):
@@ -212,12 +218,20 @@ class SourceEmbeddingCache:
             if not isinstance(embedded, (list, tuple)) or len(embedded) != len(chunk):
                 raise ValueError("Embedder returned an invalid batch")
             checked = [_validated_vector(vector) for vector in embedded]
-            vectors.update(zip(chunk, checked))
-            with self._connect() as conn, conn.cursor() as cur:
-                for text_hash, vector in zip(chunk, checked):
-                    cur.execute("""INSERT INTO teachcopilot.personal_graph_source_embedding_cache
-                        (learner_id,model_identity_digest,text_sha256,embedding) VALUES (%s,%s,%s,%s::vector)
-                        ON CONFLICT (learner_id,model_identity_digest,text_sha256) DO UPDATE
-                        SET embedding=EXCLUDED.embedding""",
-                                (self.learner_id, self.model_identity_digest, text_hash, _vector_literal(vector)))
+            batch = list(zip(chunk, checked))
+            vectors.update(batch)
+            if save_batch is None:
+                with self._connect() as conn, conn.cursor() as cur:
+                    self.store_batch(cur, batch)
+            else:
+                save_batch(batch)
         return [vectors[text_hash] for text_hash in hashes]
+
+    def store_batch(self, cursor, batch):
+        require_epoch(cursor, self.learner_id, self.memory_epoch)
+        for text_hash, vector in batch:
+            cursor.execute("""INSERT INTO teachcopilot.personal_graph_source_embedding_cache
+                (learner_id,model_identity_digest,text_sha256,embedding) VALUES (%s,%s,%s,%s::vector)
+                ON CONFLICT (learner_id,model_identity_digest,text_sha256) DO UPDATE
+                SET embedding=EXCLUDED.embedding""",
+                           (self.learner_id, self.model_identity_digest, text_hash, _vector_literal(vector)))

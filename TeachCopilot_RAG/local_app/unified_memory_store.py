@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from uuid import UUID
 
-from psycopg2.extras import Json
+from psycopg2.extras import Json, execute_values
 
 from .memory_store import MemoryIdempotencyConflict, MemoryStoreMixin, _revision_error, _row
 from .timezones import utc_datetime
+from .unified_memory_profile import replay_personal_changes
 
 # Store-level integrity failures inside savepoint-wrapped persist artifacts are
 # component degradations, never contract exceptions (A-report F2 pattern).
@@ -23,9 +26,33 @@ try:
 except ImportError:  # pragma: no cover - deployments without the DB driver
     _INTEGRITY_ERRORS = ()
 
-ANSWER_HEADING = re.compile(r"^\s*#{1,6}\s*((?:ответ\w*|answer\w*|ключ\w*|key\w*|решени\w*).*)$", re.IGNORECASE | re.MULTILINE)
-ANY_HEADING = re.compile(r"^\s*#{1,6}\s+", re.MULTILINE)
+ANSWER_TITLE = re.compile(r"^(?:ответ\w*|answer\w*|ключ\w*|key\w*|решени\w*)", re.IGNORECASE)
+MARKDOWN_HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+([^\r\n]*)", re.MULTILINE)
 STAGE_VALUES = ("not_started", "warmup", "explanation", "practice", "check", "completed")
+
+# A live fact needs review when a source it rests on was corrected, directly or
+# further down the chain, and the teacher has not decided it since then.
+_CORRECTED_SOURCES = """WITH RECURSIVE corrected AS (
+        SELECT c.corrects_source_id AS source_id,c.id,c.created_at
+        FROM teachcopilot.memory_sources c
+        WHERE c.learner_id=%(learner)s AND c.corrects_source_id IS NOT NULL
+        UNION ALL
+        SELECT k.source_id,n.id,n.created_at
+        FROM corrected k JOIN teachcopilot.memory_sources n
+            ON n.learner_id=%(learner)s AND n.corrects_source_id=k.id
+    ), facts AS (SELECT t.*,({live} AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements({refs}) ref
+            JOIN corrected k ON k.source_id=ref->>'source_id'
+            WHERE t.decided_at IS NULL OR t.decided_at<k.created_at)) AS needs_review
+        FROM teachcopilot.{table} t WHERE t.learner_id=%(learner)s)
+    """
+_REVIEWED_CHANGES = _CORRECTED_SOURCES.format(
+    table="unified_personal_changes", refs="t.source_refs || t.evidence",
+    live="""t.reverts_id IS NULL AND t.status IN ('proposed','applied') AND NOT EXISTS (
+        SELECT 1 FROM teachcopilot.unified_personal_changes r WHERE r.reverts_id=t.id)""")
+_REVIEWED_CANDIDATES = _CORRECTED_SOURCES.format(
+    table="unified_academic_candidates", refs="t.source_refs",
+    live="t.status IN ('pending','accepted')")
 
 
 def _json(value):
@@ -44,17 +71,19 @@ def parse_answer_sections(lesson_text: str):
     """Defensively locate Markdown answer sections in generated lesson text.
 
     The client never decides where answers live. A section starts at a heading
-    that names answers/keys/solutions and runs to the next heading of any
-    level. Unmatched text stays untouched; the projection only excludes the
-    exact spans found here.
+    that names answers/keys/solutions and runs to the next heading at the
+    same or a higher level.
     """
     sections = []
-    matches = list(ANSWER_HEADING.finditer(lesson_text or ""))
-    heading_positions = [match.start() for match in ANY_HEADING.finditer(lesson_text or "")]
-    for index, match in enumerate(matches):
-        start = match.start()
-        end = next((position for position in heading_positions if position > start), len(lesson_text))
-        sections.append({"heading": match.group(1).strip(), "start": start, "end": end})
+    headings = list(MARKDOWN_HEADING.finditer(lesson_text or ""))
+    for index, heading in enumerate(headings):
+        title = heading.group(2).strip()
+        if not ANSWER_TITLE.match(title):
+            continue
+        level = len(heading.group(1))
+        end = next((next_heading.start() for next_heading in headings[index + 1:]
+                    if len(next_heading.group(1)) <= level), len(lesson_text))
+        sections.append({"heading": title, "start": heading.start(), "end": end})
     return sections
 
 
@@ -72,6 +101,11 @@ def redact_lesson_text(lesson_text: str, sections):
         removed = True
     kept.append(lesson_text[position:])
     return "".join(kept), removed
+
+
+def student_lesson_text(lesson_text: str) -> str:
+    # Older saved spans ended at subheadings, so reparse at projection time.
+    return redact_lesson_text(lesson_text, parse_answer_sections(lesson_text))[0]
 
 
 class UnifiedMemoryStoreMixin:
@@ -154,11 +188,9 @@ class UnifiedMemoryStoreMixin:
             return _row(row)
 
     def get_lesson_task_catalog(self, lesson_id, learner_id):
-        """Return ``(lesson_row, catalog_or_None)``; ``None`` marks a lesson
-        saved before the catalog existed (explicit limitation, never a write).
-        """
+        """Return the lesson text and stored catalog, if it has one."""
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT id,revision,status,task_catalog FROM teachcopilot.unified_lessons
+            cur.execute("""SELECT id,revision,status,task_catalog,lesson_text FROM teachcopilot.unified_lessons
                 WHERE id=%s AND learner_id=%s""", (lesson_id, learner_id))
             row = cur.fetchone()
             if row is None:
@@ -176,14 +208,18 @@ class UnifiedMemoryStoreMixin:
             return []
         if type(limit) is not int or not 1 <= limit <= 10:
             raise ValueError("lesson plan context limit must be between 1 and 10")
+        words = re.findall(r"[^\W_]+", query)
+        if not words:
+            return []
+        search_query = " OR ".join(f'"{word}"' for word in dict.fromkeys(words))
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT id,revision,topic_id,minutes,lesson_text,answer_sections,
                     answers_text,ts_rank(to_tsvector('russian',lesson_text),q1) AS rank
-                FROM teachcopilot.unified_lessons, plainto_tsquery('russian',%s) q1
+                FROM teachcopilot.unified_lessons, websearch_to_tsquery('russian',%s) q1
                 WHERE learner_id=%s AND status='approved'
                     AND to_tsvector('russian',lesson_text) @@ q1
                 ORDER BY rank DESC,updated_at DESC,id DESC LIMIT %s""",
-                (query, learner_id, limit))
+                (search_query, learner_id, limit))
             return [_row(row) for row in cur.fetchall()]
 
     def confirm_unified_lesson(self, lesson_id, learner_id, expected_revision, actor_id, request_id):
@@ -246,6 +282,10 @@ class UnifiedMemoryStoreMixin:
             return dict(_row(cur.fetchone()), created=True)
 
     def get_unified_lesson_state(self, session_id, learner_id):
+        try:
+            UUID(str(session_id))
+        except (ValueError, TypeError, AttributeError):
+            return None
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT s.*,l.topic_id,l.minutes FROM teachcopilot.unified_lesson_states s
                 JOIN teachcopilot.unified_lessons l ON l.id=s.lesson_id AND l.learner_id=s.learner_id
@@ -411,70 +451,141 @@ class UnifiedMemoryStoreMixin:
             WHERE learner_id=%s""", (learner_id,))
         return dict(row, created=True)
 
-    def revert_personal_change(self, learner_id, change_id, actor_id, request_id=None):
-        """Append a reverting event; the applied event is never rewritten."""
+    @staticmethod
+    def _bump_changes_revision_cur(cur, learner_id):
+        cur.execute("""UPDATE teachcopilot.learners SET unified_changes_revision=unified_changes_revision+1
+            WHERE learner_id=%s RETURNING unified_changes_revision""", (learner_id,))
+        return cur.fetchone()["unified_changes_revision"]
+
+    # ------------------------------------------------------- reviewed changes
+    # Lock order of every review writer: queue advisory lock (only when it
+    # enqueues), then the learner row, then the reviewed row (SP-1).
+    @contextmanager
+    def _learner_review_cursor(self, learner_id, *, enqueues=False):
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
-                WHERE id=%s AND learner_id=%s FOR UPDATE""", (change_id, learner_id))
-            target = cur.fetchone()
-            if target is None:
-                raise KeyError(change_id)
-            if target["status"] != "applied" or target["scope"] != "durable":
-                raise ValueError("only an applied durable personal change can be reverted")
-            cur.execute("SELECT 1 FROM teachcopilot.unified_personal_changes WHERE reverts_id=%s", (target["id"],))
+            if enqueues:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('teachcopilot_memory_queue',0))")
+            self._memory_learner(cur, learner_id)
+            yield cur
+
+    def review_unified_changes(self, learner_id, expected_revision, apply):
+        """Compare-and-set one review in a single transaction.
+
+        Locks the learner row, checks the revision the reviewer listed, runs
+        ``apply(cur)`` and bumps the revision once if anything was applied. Any
+        exception rolls every action back. Returns ``(results, revision)``;
+        results is None when the revision has moved.
+        """
+        with self._learner_review_cursor(learner_id, enqueues=True) as cur:
+            cur.execute("SELECT unified_changes_revision FROM teachcopilot.learners WHERE learner_id=%s",
+                        (learner_id,))
+            revision = cur.fetchone()["unified_changes_revision"]
+            if revision != expected_revision:
+                return None, revision
+            results = apply(cur)
+            if any(item["applied"] for item in results):
+                revision = self._bump_changes_revision_cur(cur, learner_id)
+            return results, revision
+
+    def revert_personal_change(self, learner_id, change_id, actor_id, request_id=None):
+        """Append reverting events for every applied half of a replacement."""
+        with self._learner_review_cursor(learner_id) as cur:
+            outcome = self._revert_personal_change_cur(cur, learner_id, change_id, actor_id, request_id)
+            if outcome["reverted"]:
+                self._bump_changes_revision_cur(cur, learner_id)
+            return outcome
+
+    @staticmethod
+    def _replacement_members_cur(cur, learner_id, change_id):
+        """Lock one change and the other halves of its replacement, in event order."""
+        cur.execute("""SELECT id,run_id,source_refs FROM teachcopilot.unified_personal_changes
+            WHERE id=%s AND learner_id=%s""", (change_id, learner_id))
+        found = cur.fetchone()
+        if found is None:
+            raise KeyError(change_id)
+        replacement_id = next((ref["replacement_id"] for ref in _json(found["source_refs"]) or []
+                               if isinstance(ref, dict) and ref.get("replacement_id")), None)
+        linked = None if replacement_id is None else Json([{"replacement_id": replacement_id}])
+        cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
+            WHERE learner_id=%s AND (id=%s OR (reverts_id IS NULL
+                AND run_id IS NOT DISTINCT FROM %s AND source_refs @> %s::jsonb))
+            ORDER BY event_seq FOR UPDATE""",
+            (learner_id, found["id"], found["run_id"], linked))
+        members = cur.fetchall()
+        return next(row for row in members if row["id"] == found["id"]), members
+
+    @classmethod
+    def _revert_personal_change_cur(cls, cur, learner_id, change_id, actor_id, request_id=None):
+        target, members = cls._replacement_members_cur(cur, learner_id, change_id)
+        if target["status"] != "applied" or target["scope"] != "durable":
+            raise ValueError("only an applied durable personal change can be reverted")
+        outcome = {"reverted": False, "change_id": str(target["id"])}
+        for member in members:
+            if member["status"] != "applied" or member["scope"] != "durable":
+                continue
+            cur.execute("SELECT 1 FROM teachcopilot.unified_personal_changes WHERE reverts_id=%s",
+                        (member["id"],))
             if cur.fetchone():
-                return {"reverted": False, "change_id": str(target["id"])}
+                continue
+            is_target = member["id"] == target["id"]
             cur.execute("""INSERT INTO teachcopilot.unified_personal_changes
                 (learner_id,session_id,run_id,category,operation,value,scope,status,explicit_durable,
                  evidence,source_refs,decided_by,decided_at,request_id,reverts_id)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,'reverted',%s,%s,%s,%s,now(),%s,%s) RETURNING id""",
-                (learner_id, target["session_id"], target["run_id"], target["category"], target["operation"],
-                 target["value"], target["scope"], target["explicit_durable"], target["evidence"],
-                 target["source_refs"], str(actor_id), request_id, target["id"]))
-            revert_id = cur.fetchone()["id"]
-            cur.execute("""UPDATE teachcopilot.learners SET unified_changes_revision=unified_changes_revision+1
-                WHERE learner_id=%s""", (learner_id,))
-            return {"reverted": True, "change_id": str(target["id"]), "revert_id": str(revert_id)}
+                (learner_id, member["session_id"], member["run_id"], member["category"],
+                 member["operation"], member["value"], member["scope"], member["explicit_durable"],
+                 Json(member["evidence"]), Json(member["source_refs"]), str(actor_id),
+                 request_id if is_target else None, member["id"]))
+            reverted = cur.fetchone()
+            outcome["reverted"] = True
+            if is_target:
+                outcome["revert_id"] = str(reverted["id"])
+        return outcome
 
     def durable_personal_change_events(self, learner_id):
         """All durable change events of one learner in replay (source) order.
 
         Migration 027 gives every event a stable ``event_seq``; before it
         existed, ``(created_at, id)`` order is used. The facade replays these
-        over the manual profile to build the effective projection.
+        over the manual profile to build the effective projection. Facts whose
+        evidence was corrected wait for the teacher and are left out.
         """
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
-                WHERE learner_id=%s AND scope='durable'
-                ORDER BY event_seq""", (learner_id,))
+            cur.execute(_REVIEWED_CHANGES + """SELECT * FROM facts
+                WHERE scope='durable' AND NOT needs_review ORDER BY event_seq""",
+                {"learner": learner_id})
             return [_row(row) for row in cur.fetchall()]
 
     def project_personal_changes(self, learner_id):
         """Current durable projection replayed from append-only events."""
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
-                WHERE learner_id=%s AND scope='durable' ORDER BY event_seq""", (learner_id,))
-            events = [_row(row) for row in cur.fetchall()]
-        reverted = {event["reverts_id"] for event in events if event["reverts_id"]}
-        values = {"interest": [], "avoided_interest": [], "preference": []}
-        for event in events:
-            # Revert markers carry the superseded fact but never replay it; a
-            # reverted event stays in history with its original status.
-            if event["reverts_id"] or event["id"] in reverted or event["status"] != "applied":
-                continue
-            bucket = values[event["category"]]
-            if event["operation"] in ("add", "update"):
-                if event["value"] not in bucket:
-                    bucket.append(event["value"])
-            elif event["operation"] == "remove" and event["value"] in bucket:
-                bucket.remove(event["value"])
-        return values
+        effective = replay_personal_changes({}, self.durable_personal_change_events(learner_id))
+        return {category: [item["value"] for item in effective[bucket]]
+                for category, bucket in (("interest", "interests"),
+                                         ("avoided_interest", "avoided_interests"),
+                                         ("preference", "preferences"))}
 
     def list_personal_changes(self, learner_id):
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
-                WHERE learner_id=%s ORDER BY created_at DESC,id DESC""", (learner_id,))
-            return [_row(row) for row in cur.fetchall()]
+            return self._list_personal_changes_cur(cur, learner_id)
+
+    @staticmethod
+    def _list_personal_changes_cur(cur, learner_id):
+        cur.execute(_REVIEWED_CHANGES + "SELECT * FROM facts ORDER BY created_at DESC,id DESC",
+                    {"learner": learner_id})
+        return [_row(row) for row in cur.fetchall()]
+
+    def unified_changes_snapshot(self, learner_id):
+        """``(candidates, changes, revision)`` as of one moment, for the review list."""
+        with self._connect() as conn, conn.cursor() as cur:
+            conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            candidates = self._list_academic_candidates_cur(cur, learner_id)
+            changes = self._list_personal_changes_cur(cur, learner_id)
+            cur.execute("SELECT unified_changes_revision FROM teachcopilot.learners WHERE learner_id=%s",
+                        (learner_id,))
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(learner_id)
+            return candidates, changes, row["unified_changes_revision"]
 
     def get_unified_changes_revision(self, learner_id):
         with self._connect() as conn, conn.cursor() as cur:
@@ -520,28 +631,45 @@ class UnifiedMemoryStoreMixin:
 
     def list_academic_candidates(self, learner_id):
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_academic_candidates
-                WHERE learner_id=%s ORDER BY created_at DESC,id DESC""", (learner_id,))
+            return self._list_academic_candidates_cur(cur, learner_id)
+
+    @staticmethod
+    def _list_academic_candidates_cur(cur, learner_id):
+        cur.execute(_REVIEWED_CANDIDATES + "SELECT * FROM facts ORDER BY created_at DESC,id DESC",
+                    {"learner": learner_id})
+        return [_row(row) for row in cur.fetchall()]
+
+    def recent_accepted_academic_candidates(self, learner_id, *, limit):
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(_REVIEWED_CANDIDATES + """SELECT id,category,proposed_value,source_refs
+                FROM facts WHERE status='accepted' AND NOT needs_review
+                ORDER BY decided_at DESC NULLS LAST,id DESC LIMIT %(limit)s""",
+                {"learner": learner_id, "limit": limit})
             return [_row(row) for row in cur.fetchall()]
 
     def decide_academic_candidate(self, learner_id, candidate_id, decision, actor_id, note=None):
+        """Decide a pending candidate, or decide again one that needs review."""
+        with self._learner_review_cursor(learner_id) as cur:
+            row = self._decide_academic_candidate_cur(cur, learner_id, candidate_id, decision, actor_id, note)
+            if row["applied"]:
+                self._bump_changes_revision_cur(cur, learner_id)
+            return row
+
+    @classmethod
+    def _decide_academic_candidate_cur(cls, cur, learner_id, candidate_id, decision, actor_id, note=None):
         if decision not in ("accepted", "rejected"):
             raise ValueError("unknown candidate decision")
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_academic_candidates
-                WHERE id=%s AND learner_id=%s FOR UPDATE""", (candidate_id, learner_id))
-            candidate = cur.fetchone()
-            if candidate is None:
-                raise KeyError(candidate_id)
-            if candidate["status"] != "pending":
-                return dict(_row(candidate), applied=False)
-            cur.execute("""UPDATE teachcopilot.unified_academic_candidates
-                SET status=%s,decided_by=%s,decided_at=now(),decision_note=%s
-                WHERE id=%s RETURNING *""", (decision, str(actor_id), note, candidate_id))
-            row = _row(cur.fetchone())
-            cur.execute("""UPDATE teachcopilot.learners SET unified_changes_revision=unified_changes_revision+1
-                WHERE learner_id=%s""", (learner_id,))
-            return dict(row, applied=True)
+        cur.execute("""SELECT 1 FROM teachcopilot.unified_academic_candidates
+            WHERE id=%s AND learner_id=%s FOR UPDATE""", (candidate_id, learner_id))
+        candidate = cls._academic_candidate_cur(cur, learner_id, candidate_id)
+        if candidate is None:
+            raise KeyError(candidate_id)
+        if candidate["status"] != "pending" and not candidate["needs_review"]:
+            return dict(candidate, applied=False)
+        cur.execute("""UPDATE teachcopilot.unified_academic_candidates
+            SET status=%s,decided_by=%s,decided_at=now(),decision_note=%s
+            WHERE id=%s RETURNING *""", (decision, str(actor_id), note, candidate_id))
+        return dict(_row(cur.fetchone()), applied=True)
 
     def accept_academic_candidate_canonically(self, learner_id, candidate_id, actor_id, *,
                                               topic_id, note_text):
@@ -551,71 +679,88 @@ class UnifiedMemoryStoreMixin:
         Decision, the approved teacher-note source and its durable
         memory_update job either all commit or none do; a queue-full failure
         rolls the acceptance back instead of leaving an accepted candidate
-        without its canonical note. The advisory queue lock is taken first
-        (reentrant inside _enqueue_memory_job), keeping the SP-1 ordering.
+        without its canonical note.
         """
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('teachcopilot_memory_queue',0))")
-            cur.execute("""SELECT * FROM teachcopilot.unified_academic_candidates
-                WHERE id=%s AND learner_id=%s FOR UPDATE""", (candidate_id, learner_id))
-            candidate = cur.fetchone()
-            if candidate is None:
-                raise KeyError(candidate_id)
-            if candidate["status"] != "pending":
-                return dict(_row(candidate), applied=False, note_source_id=None)
-            cur.execute("""UPDATE teachcopilot.unified_academic_candidates
-                SET status='accepted',decided_by=%s,decided_at=now()
-                WHERE id=%s RETURNING *""", (str(actor_id), candidate_id))
-            row = _row(cur.fetchone())
-            cur.execute("""UPDATE teachcopilot.learners SET unified_changes_revision=unified_changes_revision+1
-                WHERE learner_id=%s""", (learner_id,))
-            source = self._memory_source(cur, learner_id, topic_id, actor_id, note_text,
-                                         author_role="teacher", approved=True,
-                                         source_key=f"unified-candidate:{candidate_id}")
-            job = self._enqueue_memory_job(cur, learner_id, topic_id, "memory_update",
-                                           {"source_id": source["id"]}, actor_id,
-                                           method="tail", idempotency_key=f"source:{source['id']}")
-            return dict(row, applied=True, note_source_id=source["id"], job_id=job["id"])
+        with self._learner_review_cursor(learner_id, enqueues=True) as cur:
+            row = self._accept_academic_candidate_cur(cur, learner_id, candidate_id, actor_id,
+                                                      topic_id=topic_id, note_text=note_text)
+            if row["applied"]:
+                self._bump_changes_revision_cur(cur, learner_id)
+            return row
+
+    def _accept_academic_candidate_cur(self, cur, learner_id, candidate_id, actor_id, *,
+                                       topic_id, note_text):
+        row = self._decide_academic_candidate_cur(cur, learner_id, candidate_id, "accepted", actor_id)
+        if not row["applied"]:
+            return dict(row, note_source_id=None)
+        source = self._memory_source(cur, learner_id, topic_id, actor_id, note_text,
+                                     author_role="teacher", approved=True,
+                                     source_key=f"unified-candidate:{candidate_id}")
+        job = self._enqueue_memory_job(cur, learner_id, topic_id, "memory_update",
+                                       {"source_id": source["id"]}, actor_id,
+                                       method="tail", idempotency_key=f"source:{source['id']}")
+        return dict(row, note_source_id=source["id"], job_id=job["id"])
 
     def get_personal_change(self, learner_id, change_id):
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
-                WHERE id=%s AND learner_id=%s""", (change_id, learner_id))
-            row = cur.fetchone()
-            return _row(row) if row else None
+            return self._personal_change_cur(cur, learner_id, change_id)
+
+    @staticmethod
+    def _personal_change_cur(cur, learner_id, change_id):
+        cur.execute(_REVIEWED_CHANGES + "SELECT * FROM facts WHERE id=%(id)s",
+                    {"learner": learner_id, "id": change_id})
+        row = cur.fetchone()
+        return _row(row) if row else None
 
     def decide_personal_change(self, learner_id, change_id, decision, actor_id):
+        """Decide both halves together, including reconfirming corrected facts."""
+        with self._learner_review_cursor(learner_id) as cur:
+            row = self._decide_personal_change_cur(cur, learner_id, change_id, decision, actor_id)
+            if row["applied"]:
+                self._bump_changes_revision_cur(cur, learner_id)
+            return row
+
+    @classmethod
+    def _decide_personal_change_cur(cls, cur, learner_id, change_id, decision, actor_id):
         if decision not in ("applied", "rejected"):
             raise ValueError("unknown personal change decision")
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_personal_changes
-                WHERE id=%s AND learner_id=%s FOR UPDATE""", (change_id, learner_id))
-            change = cur.fetchone()
-            if change is None:
-                raise KeyError(change_id)
-            if change["status"] != "proposed":
-                return dict(_row(change), applied=False)
+        target, members = cls._replacement_members_cur(cur, learner_id, change_id)
+        cur.execute(_REVIEWED_CHANGES + "SELECT id FROM facts WHERE needs_review",
+                    {"learner": learner_id})
+        stale = {row["id"] for row in cur.fetchall()}
+        result = dict(_row(target), applied=False)
+        for member in members:
+            confirms = decision == "applied" and member["status"] == "applied" and member["id"] in stale
+            if member["status"] != "proposed" and not confirms:
+                continue
             cur.execute("""UPDATE teachcopilot.unified_personal_changes
                 SET status=%s,decided_by=%s,decided_at=now()
-                WHERE id=%s RETURNING *""", (decision, str(actor_id), change_id))
+                WHERE id=%s RETURNING *""", (decision, str(actor_id), member["id"]))
             row = _row(cur.fetchone())
-            cur.execute("""UPDATE teachcopilot.learners SET unified_changes_revision=unified_changes_revision+1
-                WHERE learner_id=%s""", (learner_id,))
-            return dict(row, applied=True)
+            result["applied"] = True
+            if member["id"] == target["id"]:
+                result.update(row)
+        return result
 
     def get_academic_candidate(self, learner_id, candidate_id):
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("""SELECT * FROM teachcopilot.unified_academic_candidates
-                WHERE id=%s AND learner_id=%s""", (candidate_id, learner_id))
-            row = cur.fetchone()
-            return _row(row) if row else None
+            return self._academic_candidate_cur(cur, learner_id, candidate_id)
 
-    def latest_open_lesson_state(self, learner_id):
+    @staticmethod
+    def _academic_candidate_cur(cur, learner_id, candidate_id):
+        cur.execute(_REVIEWED_CANDIDATES + "SELECT * FROM facts WHERE id=%(id)s",
+                    {"learner": learner_id, "id": candidate_id})
+        row = cur.fetchone()
+        return _row(row) if row else None
+
+    def latest_open_lesson_state(self, learner_id, *, actor_id=None):
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT s.*,l.topic_id,l.minutes FROM teachcopilot.unified_lesson_states s
                 JOIN teachcopilot.unified_lessons l ON l.id=s.lesson_id AND l.learner_id=s.learner_id
+                JOIN teachcopilot.learning_sessions ls ON ls.id=s.learning_session_id AND ls.learner_id=s.learner_id
                 WHERE s.learner_id=%s AND s.stage<>'completed'
-                ORDER BY s.updated_at DESC LIMIT 1""", (learner_id,))
+                    AND (%s IS NULL OR ls.actor_id=%s)
+                ORDER BY s.updated_at DESC LIMIT 1""", (learner_id, actor_id, actor_id))
             row = cur.fetchone()
             return _row(row) if row else None
 
@@ -811,7 +956,7 @@ class UnifiedMemoryStoreMixin:
     def persist_unified_run(self, learner_id, session_id, *, status, provisional,
                             source_fingerprint, prompt_recipe, model_identity, summary,
                             coverage, warnings, request_id, summary_version=None, changes=(),
-                            candidates=(), release_claim=None):
+                            candidates=(), release_claim=None, memory_epoch=None):
         """Persist the run, its summary version and every side effect in ONE
         transaction (P1.2 personal-change atomicity), then release the
         processing claim in the same commit.
@@ -825,7 +970,10 @@ class UnifiedMemoryStoreMixin:
         if status not in ("completed", "partial", "failed"):
             raise ValueError("unknown processing run status")
         warnings = list(warnings or [])
+        from .memory_epoch import require_epoch
         with self._connect() as conn, conn.cursor() as cur:
+            # Applying personal changes can update the learner row itself.
+            require_epoch(cur, learner_id, memory_epoch, update=True)
             cur.execute("""INSERT INTO teachcopilot.unified_processing_runs
                 (learner_id,session_id,status,provisional,source_fingerprint,prompt_recipe,
                  model_identity,summary,coverage,warnings,request_id,completed_at)
@@ -857,21 +1005,27 @@ class UnifiedMemoryStoreMixin:
                                      "source_refs": summary_version["source_refs"],
                                      "coverage": summary_version["coverage"],
                                      "provisional": bool(summary_version["provisional"])}
-            for change in changes:
+            # The halves of a replacement are saved or rejected together.
+            decisions = {}
+            for index, change in enumerate(changes):
+                decisions.setdefault(change.get("replacement_id") or index, []).append(change)
+            for members in decisions.values():
                 cur.execute("SAVEPOINT personal_change")
                 try:
-                    self._append_personal_change_cur(
-                        cur, learner_id, category=change["category"], operation=change["operation"],
-                        value=change["value"], scope=change["scope"], status=change["status"],
-                        evidence=change.get("evidence"), source_refs=change.get("source_refs"),
-                        session_id=session_id, run_id=run["id"],
-                        explicit_durable=change.get("explicit_durable", False),
-                        request_id=change.get("request_id"))
+                    for change in members:
+                        self._append_personal_change_cur(
+                            cur, learner_id, category=change["category"], operation=change["operation"],
+                            value=change["value"], scope=change["scope"], status=change["status"],
+                            evidence=change.get("evidence"), source_refs=change.get("source_refs"),
+                            session_id=session_id, run_id=run["id"],
+                            explicit_durable=change.get("explicit_durable", False),
+                            request_id=change.get("request_id"))
                 except (ValueError,) + _INTEGRITY_ERRORS:
                     cur.execute("ROLLBACK TO SAVEPOINT personal_change")
-                    warnings.append({"code": "personal_change_rejected",
+                    warnings.extend({"code": "personal_change_rejected",
                                      "category": change["category"],
-                                     "value": str(change.get("value", ""))[:80]})
+                                     "value": str(change.get("value", ""))[:80]}
+                                    for change in members)
             for candidate in candidates:
                 cur.execute("SAVEPOINT academic_candidate")
                 try:
@@ -912,7 +1066,7 @@ class UnifiedMemoryStoreMixin:
             raise ValueError("claim lease must be between 60 and 14400 seconds")
 
     def acquire_processing_claim(self, learner_id, session_id, source_fingerprint, prompt_recipe,
-                                 model_identity, *, claimed_by, lease_seconds=1800):
+                                 model_identity, *, claimed_by, lease_seconds=1800, memory_epoch=None):
         """Durable identity claim for one exact processing run.
 
         Returns ``{"claimed": True, "claim_token": ...}`` when this caller owns
@@ -920,7 +1074,9 @@ class UnifiedMemoryStoreMixin:
         unexpired claim exists. An expired lease is taken over atomically.
         """
         self._validate_claim_lease(lease_seconds)
+        from .memory_epoch import require_epoch
         with self._connect() as conn, conn.cursor() as cur:
+            require_epoch(cur, learner_id, memory_epoch)
             cur.execute("""INSERT INTO teachcopilot.unified_processing_claims
                 (learner_id,session_id,source_fingerprint,prompt_recipe,model_identity,
                  claimed_by,lease_expires_at)
@@ -1028,6 +1184,27 @@ class UnifiedMemoryStoreMixin:
             return _row(row) if row else None
 
     # ---------------------------------------------- session snapshot (source)
+    def earlier_extraction_student_sources(self, learner_id, session_id, *, limit):
+        """Bounded same-topic student evidence from earlier completed sessions."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT s.id AS source_id,s.learning_session_id AS session_id,
+                    s.author_role,s.content AS text
+                FROM teachcopilot.learning_sessions current_session
+                JOIN teachcopilot.memory_sources s
+                    ON s.learner_id=current_session.learner_id AND s.topic_id=current_session.topic_id
+                JOIN teachcopilot.learning_sessions previous_session
+                    ON previous_session.id=s.learning_session_id AND previous_session.learner_id=s.learner_id
+                WHERE current_session.id=%s AND current_session.learner_id=%s
+                    AND previous_session.status='completed'
+                    AND previous_session.completed_at<=current_session.created_at
+                    AND previous_session.id<>current_session.id
+                    AND s.author_role='student'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM teachcopilot.memory_sources correction
+                        WHERE correction.corrects_source_id=s.id AND correction.learner_id=s.learner_id)
+                ORDER BY s.source_order DESC LIMIT %s""", (session_id, learner_id, limit))
+            return [_row(row) for row in reversed(cur.fetchall())]
+
     def unified_session_snapshot(self, learner_id, session_id):
         """Ordered, learner-scoped session transcript for processing.
 
@@ -1043,7 +1220,12 @@ class UnifiedMemoryStoreMixin:
             session = cur.fetchone()
             if session is None:
                 raise KeyError(session_id)
-            cur.execute("""WITH RECURSIVE session_sources AS (
+            sources = self._unified_session_sources(cur, learner_id, session_id)
+        return {"session": dict(_row(session)), "sources": sources}
+
+    @staticmethod
+    def _unified_session_sources(cur, learner_id, session_id, *, limit=None):
+        cur.execute("""WITH RECURSIVE session_sources AS (
                     SELECT s.id, s.learner_id
                     FROM teachcopilot.memory_sources s
                     WHERE s.learning_session_id=%s AND s.learner_id=%s
@@ -1051,6 +1233,17 @@ class UnifiedMemoryStoreMixin:
                     SELECT c.id, c.learner_id
                     FROM session_sources r JOIN teachcopilot.memory_sources c
                         ON c.corrects_source_id=r.id AND c.learner_id=r.learner_id
+                ), corrections AS (
+                    SELECT c.corrects_source_id AS source_id,c.id,c.source_order
+                    FROM session_sources r JOIN teachcopilot.memory_sources c
+                        ON c.corrects_source_id=r.id AND c.learner_id=r.learner_id
+                    UNION ALL
+                    SELECT k.source_id,n.id,n.source_order
+                    FROM corrections k JOIN teachcopilot.memory_sources n
+                        ON n.corrects_source_id=k.id AND n.learner_id=%s
+                ), latest_correction AS (
+                    SELECT DISTINCT ON (source_id) source_id,id FROM corrections
+                    ORDER BY source_id,source_order DESC
                 )
                 SELECT s.id AS source_id,s.source_order,s.author_role,s.content AS text,
                     s.created_at,s.topic_id,s.approved,s.corrects_source_id,
@@ -1062,13 +1255,9 @@ class UnifiedMemoryStoreMixin:
                 LEFT JOIN teachcopilot.learning_messages m
                     ON m.source_id=s.id AND m.learner_id=s.learner_id
                     AND m.learning_session_id=s.learning_session_id
-                LEFT JOIN LATERAL (
-                    SELECT c.id FROM teachcopilot.memory_sources c
-                    WHERE c.corrects_source_id=s.id AND c.learner_id=s.learner_id
-                    ORDER BY c.created_at,c.id LIMIT 1) corr ON TRUE
-                ORDER BY s.source_order""", (session_id, learner_id))
-            sources = [_row(row) for row in cur.fetchall()]
-        return {"session": dict(_row(session)), "sources": sources}
+                LEFT JOIN latest_correction corr ON corr.source_id=s.id
+                ORDER BY s.source_order LIMIT %s""", (session_id, learner_id, learner_id, limit))
+        return [_row(row) for row in cur.fetchall()]
 
     def memory_source_correction_refs(self, learner_id, source_ids):
         if not source_ids:
@@ -1080,39 +1269,143 @@ class UnifiedMemoryStoreMixin:
             return {row["id"]: row["corrects_source_id"] for row in cur.fetchall()}
 
     # ------------------------------------------- persisted conversation chunks
-    def upsert_conversation_chunks(self, learner_id, actor_id, chunks):
+    @contextmanager
+    def conversation_chunk_snapshot(self, learner_id, actor_id, recipe):
+        """Serialize index preparation across short transactions on one connection."""
+        scope = (learner_id, str(actor_id), recipe)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (json.dumps(("recall", *scope)),))
+            # Store._connect closes the dedicated connection and releases the lock.
+            yield cur
+
+    @staticmethod
+    def prune_legacy_conversation_chunks(cursor, learner_id, actor_id, recipe):
+        cursor.execute("""DELETE FROM teachcopilot.unified_conversation_chunks
+            WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s AND index_session_key IS NULL""",
+            (learner_id, str(actor_id), recipe))
+
+    @contextmanager
+    def _conversation_chunk_cursor(self, cursor):
+        if cursor is not None:
+            yield cursor
+        else:
+            with self._connect() as conn, conn.cursor() as cur:
+                yield cur
+
+    def sync_conversation_chunk_sessions(self, learner_id, actor_id, recipe, fingerprints,
+                                         build_chunks, *, cursor, prune_missing=True):
+        """Replace only changed sessions, with the index and its state committed together."""
+        scope = (learner_id, str(actor_id), recipe)
+        scoped_keys = [] if prune_missing else list(fingerprints)
+        cursor.execute("""SELECT session_key,fingerprint,chunk_count,partial_fingerprint,partial_chunk_keys
+            FROM teachcopilot.unified_conversation_chunk_sessions
+            WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s
+                AND (%s OR session_key=ANY(%s))""", (*scope, prune_missing, scoped_keys))
+        stored = {row["session_key"]: row for row in cursor.fetchall()}
+        changed = {key for key, fingerprint in fingerprints.items()
+                   if key not in stored or stored[key]["fingerprint"] != fingerprint}
+        removed = stored.keys() - fingerprints.keys() if prune_missing else set()
+        state = {key: stored[key] for key in fingerprints.keys() - changed}
+        if changed or removed:
+            chunks, records = [], []
+            for key, fingerprint in fingerprints.items():
+                if key in changed:
+                    session_chunks = build_chunks(key)
+                    state[key] = {"chunk_count": len(session_chunks),
+                                  "partial_fingerprint": None, "partial_chunk_keys": []}
+                    chunks.extend({**chunk, "index_session_key": key} for chunk in session_chunks)
+                    records.append((*scope, key, fingerprint, len(session_chunks)))
+            if chunks:
+                self.upsert_conversation_chunks(learner_id, actor_id, chunks, cursor=cursor)
+            cursor.execute("""DELETE FROM teachcopilot.unified_conversation_chunks
+                WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s
+                    AND index_session_key=ANY(%s) AND NOT (chunk_key=ANY(%s))""",
+                (*scope, list(changed | removed), [chunk["chunk_id"] for chunk in chunks]))
+            if removed:
+                cursor.execute("""DELETE FROM teachcopilot.unified_conversation_chunk_sessions
+                    WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s AND session_key=ANY(%s)""",
+                    (*scope, list(removed)))
+            if records:
+                execute_values(cursor, """INSERT INTO teachcopilot.unified_conversation_chunk_sessions
+                    (learner_id,actor_id,chunk_recipe,session_key,fingerprint,chunk_count) VALUES %s
+                    ON CONFLICT(learner_id,actor_id,chunk_recipe,session_key) DO UPDATE
+                    SET fingerprint=EXCLUDED.fingerprint,chunk_count=EXCLUDED.chunk_count,
+                        partial_fingerprint=NULL,partial_chunk_keys='{}'""", records)
+        return state
+
+    def sync_conversation_partial_session(self, learner_id, actor_id, recipe, key,
+                                          fingerprint, chunks, *, cursor):
+        """Cache one restricted view per session, reusing identical canonical chunks."""
+        scope = (learner_id, str(actor_id), recipe, key)
+        self.upsert_conversation_chunks(
+            learner_id, actor_id,
+            [{**chunk, "index_session_key": key, "is_partial": True} for chunk in chunks],
+            cursor=cursor)
+        keys = [chunk["chunk_id"] for chunk in chunks]
+        cursor.execute("""DELETE FROM teachcopilot.unified_conversation_chunks
+            WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s AND index_session_key=%s
+                AND is_partial AND NOT (chunk_key=ANY(%s))""", (*scope, keys))
+        cursor.execute("""UPDATE teachcopilot.unified_conversation_chunk_sessions
+            SET partial_fingerprint=%s,partial_chunk_keys=%s
+            WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s AND session_key=%s""",
+            (fingerprint, keys, *scope))
+        return keys
+
+    def upsert_conversation_chunks(self, learner_id, actor_id, chunks, *, cursor=None):
         """Persist chunk rows for search; returns the stored chunk keys."""
         if not chunks:
             return []
-        with self._connect() as conn, conn.cursor() as cur:
-            stored = []
-            for index, chunk in enumerate(chunks):
-                session_uuid = None
-                raw_session = chunk.get("session_id")
-                if isinstance(raw_session, str) and re.fullmatch(
-                        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", raw_session):
-                    session_uuid = raw_session
-                cur.execute("""INSERT INTO teachcopilot.unified_conversation_chunks
-                    (learner_id,actor_id,chunk_key,chunk_recipe,session_id,chunk_index,chunk_start,
-                     chunk_end,text,source_ids,spans,activity_days,first_source_order,
-                     last_source_order,search_document)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                        to_tsvector('russian',%s)||to_tsvector('simple',%s))
-                    ON CONFLICT(learner_id,actor_id,chunk_key,chunk_recipe) DO UPDATE
-                    SET text=EXCLUDED.text,source_ids=EXCLUDED.source_ids,spans=EXCLUDED.spans,
-                        activity_days=EXCLUDED.activity_days,
-                        first_source_order=EXCLUDED.first_source_order,
-                        last_source_order=EXCLUDED.last_source_order,
-                        search_document=EXCLUDED.search_document,updated_at=now()""",
-                    (learner_id, str(actor_id), chunk["chunk_id"],
-                     chunk.get("recipe", "own-conversation-fixed900-overlap120-long240-v1"),
-                     session_uuid, index, chunk["start"], chunk["end"], chunk["text"],
-                     Json(chunk["source_ids"]), Json(chunk["spans"]),
-                     list(chunk.get("activity_days") or []),
-                     chunk.get("first_source_order", 0), chunk.get("last_source_order", 0),
-                     chunk["text"], chunk["text"]))
-                stored.append(chunk["chunk_id"])
-            return stored
+        rows = []
+        for index, chunk in enumerate(chunks):
+            raw_session = chunk.get("session_id")
+            session_uuid = raw_session if isinstance(raw_session, str) and re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", raw_session) else None
+            rows.append((learner_id, str(actor_id), chunk["chunk_id"],
+                         chunk.get("recipe", "own-conversation-fixed900-overlap120-long240-v1"),
+                         session_uuid, chunk.get("chunk_index", index), chunk["start"], chunk["end"],
+                         chunk["text"], Json(chunk["source_ids"]), Json(chunk["spans"]),
+                         list(chunk.get("activity_days") or []), chunk.get("first_source_order", 0),
+                         chunk.get("last_source_order", 0), chunk.get("index_session_key"),
+                         chunk.get("is_partial", False),
+                         chunk["text"], chunk["text"]))
+        with self._conversation_chunk_cursor(cursor) as cur:
+            execute_values(cur, """INSERT INTO teachcopilot.unified_conversation_chunks AS chunks
+                (learner_id,actor_id,chunk_key,chunk_recipe,session_id,chunk_index,chunk_start,
+                 chunk_end,text,source_ids,spans,activity_days,first_source_order,last_source_order,
+                 index_session_key,is_partial,search_document) VALUES %s
+                ON CONFLICT(learner_id,actor_id,chunk_key,chunk_recipe) DO UPDATE
+                SET index_session_key=EXCLUDED.index_session_key,chunk_index=EXCLUDED.chunk_index,is_partial=FALSE,
+                    first_source_order=EXCLUDED.first_source_order,last_source_order=EXCLUDED.last_source_order,
+                    updated_at=now()
+                WHERE EXCLUDED.index_session_key IS NOT NULL AND NOT EXCLUDED.is_partial AND
+                    (chunks.is_partial OR
+                     (chunks.index_session_key,chunks.chunk_index,chunks.first_source_order,chunks.last_source_order)
+                     IS DISTINCT FROM
+                     (EXCLUDED.index_session_key,EXCLUDED.chunk_index,EXCLUDED.first_source_order,EXCLUDED.last_source_order))
+                """, rows, template="""(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    to_tsvector('russian',%s)||to_tsvector('simple',%s))""")
+        return [chunk["chunk_id"] for chunk in chunks]
+
+    def conversation_chunks_needing_embeddings(self, learner_id, actor_id, recipe, identity,
+                                                *, cursor, partial_chunk_keys=()):
+        cursor.execute("""SELECT chunk_key,text FROM teachcopilot.unified_conversation_chunks
+            WHERE learner_id=%s AND actor_id=%s AND chunk_recipe=%s
+                AND (embedding IS NULL OR embedding_identity IS DISTINCT FROM %s)
+                AND (chunk_key=ANY(%s) OR (NOT is_partial AND index_session_key IS NOT NULL))
+            ORDER BY chunk_key""", (learner_id, str(actor_id), recipe, identity, list(partial_chunk_keys)))
+        return {row["chunk_key"]: row["text"] for row in cursor.fetchall()}
+
+    def store_conversation_chunk_embeddings(self, learner_id, actor_id, recipe, identity,
+                                             embeddings, *, cursor):
+        from .personal_graph_retrieval import _vector_literal, _validated_vector
+        rows = [(learner_id, str(actor_id), recipe, key, identity,
+                 _vector_literal(_validated_vector(vector))) for key, vector in embeddings]
+        execute_values(cursor, """UPDATE teachcopilot.unified_conversation_chunks AS chunks
+            SET embedding=batch.vector::vector,embedding_identity=batch.identity,updated_at=now()
+            FROM (VALUES %s) AS batch(learner_id,actor_id,recipe,key,identity,vector)
+            WHERE (chunks.learner_id,chunks.actor_id,chunks.chunk_recipe,chunks.chunk_key)
+                =(batch.learner_id,batch.actor_id,batch.recipe,batch.key)
+                AND (chunks.embedding IS NULL OR chunks.embedding_identity IS DISTINCT FROM batch.identity)""", rows)
 
     def chunk_embedding_status(self, learner_id, actor_id, chunk_recipe, embedding_identity):
         with self._connect() as conn, conn.cursor() as cur:
@@ -1136,24 +1429,17 @@ class UnifiedMemoryStoreMixin:
                                    embedding_identity=None, query_vector=None, limit=12,
                                    session_id=None, time_filter=None, rrf_k=60,
                                    min_similarity=0.20, candidate_chunk_keys=None,
-                                   exclude_chunk_keys=None):
+                                   exclude_chunk_keys=None, cursor=None,
+                                   partial_session_keys=(), partial_chunk_keys=()):
         """Deterministic RRF over two learner- and actor-scoped channels.
 
         The vector and full-text candidate sets are both filtered by the same
         scope predicates before ranking; k=60 matches the existing curriculum
         RRF constant and the vector floor reuses the shipped engineering gate
         (cosine similarity >= min_similarity). Ties break by chunk key, so the
-        order is stable. ``candidate_chunk_keys`` restricts the search to the
-        caller's current authorized snapshot; ``exclude_chunk_keys`` remains
-        for narrow callers, but the recall now scans the snapshot in ONE call
-        instead: excluding already-seen keys would shrink the ``scoped`` set
-        before the IDF statistics and ranks are computed, so every expansion
-        sample would score its rows against a different corpus and the order
-        could drift between samples. A single call over the fixed snapshot
-        keeps IDF, both rank channels and the fused order computed on exactly
-        the same set, and it costs one round trip instead of one per batch.
-        The scan cap stays bounded (<= 1000 rows) and cannot exceed the
-        authorized snapshot because ``candidate_chunk_keys`` filters it.
+        order is stable. Recall uses the synchronized index and overlays the
+        partial-session keys before scoring. Other callers can restrict the
+        scope with explicit chunk keys. At most 1000 results are hydrated.
         """
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("search limit must be between 1 and 1000")
@@ -1162,32 +1448,40 @@ class UnifiedMemoryStoreMixin:
         days = None
         if time_filter and (time_filter.get("from") or time_filter.get("through")):
             days = [time_filter.get("from") or "0001-01-01", time_filter.get("through") or "9999-12-31"]
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._conversation_chunk_cursor(cursor) as cur:
             cur.execute("""WITH scoped AS (
                     SELECT chunk_key,chunk_index,text,source_ids,spans,activity_days,session_id,
-                           first_source_order,last_source_order,search_document,embedding
+                           first_source_order,last_source_order,search_document,embedding,embedding_identity
                     FROM teachcopilot.unified_conversation_chunks
                     WHERE learner_id=%(learner)s AND actor_id=%(actor)s AND chunk_recipe=%(recipe)s
                         AND (%(chunk_keys)s::text[] IS NULL OR chunk_key=ANY(%(chunk_keys)s::text[]))
                         AND (%(excluded_keys)s::text[] IS NULL OR NOT (chunk_key=ANY(%(excluded_keys)s::text[])))
                         AND (%(session)s::uuid IS NULL OR session_id=%(session)s::uuid)
-                        AND (%(days)s::text[] IS NULL OR activity_days && %(days)s::text[])
+                        AND (%(days)s::text[] IS NULL OR EXISTS (
+                            SELECT 1 FROM unnest(activity_days) AS day
+                            WHERE day BETWEEN (%(days)s::text[])[1] AND (%(days)s::text[])[2]))
+                        AND (chunk_key=ANY(%(partial_chunks)s::text[])
+                            OR (NOT is_partial AND (NOT %(synced)s OR (index_session_key IS NOT NULL
+                                AND index_session_key<>ALL(%(partial_sessions)s::text[])))))
                 ),
                 raw_words AS (
                     SELECT DISTINCT w AS word FROM unnest(string_to_array(
                         regexp_replace(trim(%(query)s), '\\s+', ' ', 'g'), ' ')) AS w
                     WHERE length(w) >= 2
                 ),
+                terms AS MATERIALIZED (
+                    SELECT plainto_tsquery('russian',word) || plainto_tsquery('simple',word) AS term
+                    FROM raw_words
+                ),
                 words AS (
-                    SELECT w.word,
+                    SELECT w.term,
                         (SELECT count(*) FROM scoped) AS total,
                         (SELECT count(*) FROM scoped s2
-                         WHERE s2.search_document @@ (plainto_tsquery('russian', w.word)
-                                                      || plainto_tsquery('simple', w.word))) AS df
-                    FROM raw_words w
+                         WHERE s2.search_document @@ w.term) AS df
+                    FROM terms w
                 ),
-                weighted AS (
-                    SELECT word,
+                weighted AS MATERIALIZED (
+                    SELECT term,
                         CASE WHEN df = 0 OR total = 0 THEN 0.0
                              ELSE 1.0 + ln(total::numeric / df) END AS weight
                     FROM words
@@ -1195,12 +1489,10 @@ class UnifiedMemoryStoreMixin:
                 per_word AS (
                     SELECT s.chunk_key,
                         sum(w.weight) AS score,
-                        max(ts_rank(s.search_document, plainto_tsquery('russian', w.word)
-                                    || plainto_tsquery('simple', w.word))) AS best_rank,
+                        max(ts_rank(s.search_document, w.term)) AS best_rank,
                         count(*) AS matched_words
                     FROM scoped s CROSS JOIN weighted w
-                    WHERE s.search_document @@ (plainto_tsquery('russian', w.word)
-                                                || plainto_tsquery('simple', w.word))
+                    WHERE s.search_document @@ w.term
                     GROUP BY s.chunk_key
                 ),
                 tr AS (
@@ -1211,7 +1503,7 @@ class UnifiedMemoryStoreMixin:
                 vr AS (
                     SELECT chunk_key,row_number() OVER (ORDER BY embedding <=> %(vector)s::vector,chunk_key) AS rank
                     FROM scoped
-                    WHERE embedding IS NOT NULL AND %(identity)s::text IS NOT NULL
+                    WHERE embedding IS NOT NULL AND embedding_identity=%(identity)s::text
                         AND %(vector)s::vector IS NOT NULL
                         AND (embedding <=> %(vector)s::vector) <= %(max_distance)s
                 ),
@@ -1223,13 +1515,16 @@ class UnifiedMemoryStoreMixin:
                 )
                 SELECT s.chunk_key,s.chunk_index,s.text,s.source_ids,s.spans,s.activity_days,
                        s.session_id,s.first_source_order,s.last_source_order,
-                       f.score::float8 AS score,f.vector_rank,f.text_rank
+                       f.score::float8 AS score,f.vector_rank,f.text_rank,
+                       CASE WHEN %(synced)s THEN s.embedding::text END AS embedding_literal
                 FROM fused f JOIN scoped s USING(chunk_key)
                 ORDER BY f.score DESC,s.chunk_key LIMIT %(limit)s""",
                 {"learner": learner_id, "actor": str(actor_id), "recipe": chunk_recipe,
                  "session": str(session_id) if session_id else None, "days": days,
                  "chunk_keys": list(candidate_chunk_keys) if candidate_chunk_keys is not None else None,
                  "excluded_keys": list(exclude_chunk_keys) if exclude_chunk_keys else None,
+                 "synced": cursor is not None, "partial_sessions": list(partial_session_keys),
+                 "partial_chunks": list(partial_chunk_keys),
                  "query": query,
                  "vector": ("[" + ",".join(format(float(v), ".17g") for v in query_vector) + "]")
                            if query_vector is not None else None,
@@ -1276,3 +1571,13 @@ class UnifiedMemoryStoreMixin:
             if row is None:
                 raise KeyError(learner_id)
             return dict(row)
+
+    def list_learner_student_account_ids(self, learner_id):
+        """Return the IDs of active student accounts linked to this learner."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT a.id::text AS id
+                FROM teachcopilot.accounts a
+                JOIN teachcopilot.account_learners al ON al.account_id=a.id
+                WHERE al.learner_id=%s AND al.relationship='student'
+                  AND a.role='student' AND a.active""", (learner_id,))
+            return [row["id"] for row in cur.fetchall()]

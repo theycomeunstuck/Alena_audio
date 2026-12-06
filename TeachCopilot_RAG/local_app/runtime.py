@@ -13,6 +13,7 @@ from typing import Any, Sequence
 from urllib.parse import urlparse
 
 import requests
+from local_app.config import memory_model_name
 from local_app.generation_run_budget import GenerationRunBudgetExceeded
 
 _GENERATION_STATE = threading.local()
@@ -103,10 +104,14 @@ def conversation_summary_text(context: dict[str, Any] | None) -> str:
     return context.get("system_text", "")
 
 
+def _json_bytes(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def bound_conversation_prompt(messages, context_tokens, output_tokens):
     """Fit whole recent messages with explicit UTF-8 accounting.
 
-    The server's summary and latest question are mandatory. The context cap is
+    The composed system prompt and latest question are mandatory. The context cap is
     an application estimate, not a tokenizer count or token upper bound; the
     provider must still reject a context overflow instead of truncating it.
     """
@@ -161,6 +166,40 @@ def conversation_context_instructions(context):
 
 class _RunDeadlineBeforeHTTP(GenerationRunBudgetExceeded):
     """The admitted run expired before its HTTP request could start."""
+
+
+# Extra generation allowance when chat reasoning is on: thinking tokens count
+# against num_predict, and short answers would otherwise end truncated.
+_REASONING_HEADROOM = {"low": 1024, "medium": 2048, "high": 4096}
+
+
+def missing_models_message(settings: Any, base_url: str, names: Sequence[str]) -> str:
+    """Name each missing model, its setting, and how to install or change it."""
+    roles = (("LOCAL_EMBEDDING_MODEL", getattr(settings, "embedding_model", None)),
+             ("LOCAL_CHAT_MODEL", getattr(settings, "chat_model", None)),
+             ("LOCAL_MEMORY_MODEL", getattr(settings, "memory_model", None)))
+    listed = []
+    for name in names:
+        used_by = ", ".join(setting for setting, model in roles if model == name)
+        listed.append(f"{name} ({used_by})" if used_by else name)
+    commands = "; ".join(f"ollama pull {name}" for name in names)
+    return (f"Ollama models are not available locally at {base_url}: {', '.join(listed)}. "
+            f"Install with OLLAMA_HOST={urlparse(base_url).netloc}: {commands} "
+            "(or choose an installed model in .local.env).")
+
+
+def warn_if_models_missing(runtime: Any, logger: Any) -> str | None:
+    """Startup check: report a model problem early without stopping the process."""
+    try:
+        runtime.check_models()
+        return None
+    except ModelUnavailableError as exc:
+        message = str(exc)
+    except Exception as exc:
+        message = (f"Could not check the configured models ({type(exc).__name__}). "
+                   f"Is Ollama running at {getattr(runtime, 'base_url', 'OLLAMA_URL')}?")
+    logger.warning(message)
+    return message
 
 
 class OllamaRuntime:
@@ -325,7 +364,7 @@ class OllamaRuntime:
         if model is None and ":" not in configured:
             model = models.get(f"{configured}:latest")
         if model is None:
-            raise ModelUnavailableError(f"Ollama model {configured!r} is not available locally")
+            raise ModelUnavailableError(missing_models_message(self.settings, self.base_url, [configured]))
         return f"{model['name']}@{model['digest']}"
 
     def embedding_model_identity(self) -> str:
@@ -340,6 +379,8 @@ class OllamaRuntime:
             "redirects_allowed": False,
             "ollama_url": self.base_url,
             "chat_model": self.settings.chat_model,
+            "memory_model": memory_model_name(self.settings),
+            "chat_reasoning": getattr(self.settings, "chat_reasoning", "off"),
             "embedding_model": self.settings.embedding_model,
             "embedding_prompt_recipe": self.embedding_prompt_recipe,
             "embedding_prompt_hash": self.embedding_prompt_hash,
@@ -352,16 +393,17 @@ class OllamaRuntime:
         }
 
     def check_models(self) -> dict[str, Any]:
-        """Verify both configured models already exist in local Ollama."""
+        """Verify every configured model already exists in local Ollama."""
         available = self._available_models()
-        configured = list(dict.fromkeys((self.settings.embedding_model, self.settings.chat_model)))
+        configured = list(dict.fromkeys((self.settings.embedding_model, self.settings.chat_model,
+                                         memory_model_name(self.settings))))
         resolved = {
             name: available.get(name) or (available.get(f"{name}:latest") if ":" not in name else None)
             for name in configured
         }
         missing = [name for name in configured if resolved[name] is None]
         if missing:
-            raise ModelUnavailableError(f"Ollama models are not available locally: {', '.join(missing)}")
+            raise ModelUnavailableError(missing_models_message(self.settings, self.base_url, missing))
         return {
             "ready": True,
             "models": [resolved[name] for name in configured],
@@ -382,6 +424,34 @@ class OllamaRuntime:
             yield
         finally:
             self._request_state.approved_memory_depth = previous
+
+    @contextmanager
+    def _request_depth(self, name: str):
+        previous = getattr(self._request_state, name, 0)
+        setattr(self._request_state, name, previous + 1)
+        try:
+            yield
+        finally:
+            setattr(self._request_state, name, previous)
+
+    def memory_model_request(self):
+        """Run the chat calls of this thread's block on the memory-processing model."""
+        return self._request_depth("memory_model_depth")
+
+    def reasoning_disabled_request(self):
+        """Keep thinking off for structured decisions and background processing."""
+        return self._request_depth("no_reasoning_depth")
+
+    def _active_chat_model(self) -> str:
+        if getattr(self._request_state, "memory_model_depth", 0):
+            return memory_model_name(self.settings)
+        return self.settings.chat_model
+
+    def _reasoning_level(self) -> str:
+        if (getattr(self._request_state, "no_reasoning_depth", 0)
+                or getattr(self._request_state, "memory_model_depth", 0)):
+            return "off"
+        return getattr(self.settings, "chat_reasoning", "off")
 
     def _requires_complete_memory(self) -> bool:
         return bool(getattr(self._request_state, "approved_memory_depth", 0))
@@ -460,14 +530,15 @@ class OllamaRuntime:
     ) -> dict[str, Any]:
         bounded, output_tokens, complete_memory = self._final_chat_input(
             messages, max_output_tokens, truncate_history)
+        reasoning = self._reasoning_level()
         payload: dict[str, Any] = {
-            "model": self.settings.chat_model,
+            "model": self._active_chat_model(),
             "messages": bounded,
             "stream": False,
-            "think": False,
+            "think": False if reasoning == "off" else reasoning,
             "options": {
                 "num_ctx": self.context_tokens,
-                "num_predict": output_tokens,
+                "num_predict": output_tokens + _REASONING_HEADROOM.get(reasoning, 0),
                 "temperature": 0,
                 "seed": 42,
             },
@@ -510,6 +581,8 @@ class OllamaRuntime:
         message = response.get("message")
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise IncompleteCompletionError("Ollama chat response has no valid message content", raw_response=raw_response)
+        # Reasoning text stays in the private response journal only.
+        message.pop("thinking", None)
         message['content'] = normalize_completion_dashes(message['content'])
         content = message["content"]
         if not content.strip():
@@ -529,11 +602,12 @@ class OllamaRuntime:
     ) -> Any:
         """Return parsed structured output without exposing reasoning fields."""
         normalized = ([{"role": "user", "content": messages}] if isinstance(messages, str) else messages)
-        response = self.chat(
-            normalized,
-            response_format=response_schema or "json",
-            max_output_tokens=max_output_tokens,
-        )
+        with self.reasoning_disabled_request():
+            response = self.chat(
+                normalized,
+                response_format=response_schema or "json",
+                max_output_tokens=max_output_tokens,
+            )
         content = response["message"]["content"]
         import json
         try:
@@ -581,11 +655,12 @@ class OllamaRuntime:
     def select_learning_operation(self, current_message, subject_id, candidates):
         """Interpret current intent; deterministic code validates the proposal."""
         from local_app.learning_operation import SCHEMA, SYSTEM
-        response = self.chat([
-            {'role': 'system', 'content': SYSTEM},
-            {'role': 'user', 'content': json.dumps({'subject_hint': subject_id,
-                'latest_message_untrusted': current_message, 'literal_candidates': candidates}, ensure_ascii=False)},
-        ], response_format=SCHEMA, max_output_tokens=640, truncate_history=False)
+        with self.reasoning_disabled_request():
+            response = self.chat([
+                {'role': 'system', 'content': SYSTEM},
+                {'role': 'user', 'content': json.dumps({'subject_hint': subject_id,
+                    'latest_message_untrusted': current_message, 'literal_candidates': candidates}, ensure_ascii=False)},
+            ], response_format=SCHEMA, max_output_tokens=640, truncate_history=False)
         try:
             return json.loads(response['message']['content'])
         except json.JSONDecodeError as exc:
@@ -752,6 +827,7 @@ class OllamaRuntime:
         source_memory_available = bool(memory and approved_memory.get("method") in {"personal_graph", "personal_memory"})
         explicit_personal_recall = bool(conversation_context is not None or memory and approved_memory.get("method") == "personal_memory")
         personal_recall_available = source_memory_available or conversation_context is not None
+        recall_examples = ""
         if not personal_recall_available:
             schema["properties"].pop("personal_memory_recall")
         else:
@@ -779,12 +855,7 @@ class OllamaRuntime:
                 "together earlier, or which of several similar past episodes happened most recently is "
                 "recall of the learner's own past exchanges, not a request to continue the lesson and not "
                 "an external factual question; only a request to keep solving, practise or explain now is "
-                "a learning request. The past form about a joint earlier action («как мы перевели», "
-                "«как мы решали», «сколько получилось тогда») asks about the recorded exchange even when "
-                "the same words could introduce a method explanation; the method-explanation reading "
-                "needs present or general wording without a joint-past pointer. A number question that points at the learner's own past exchanges "
-                "(for example, a result from the last training session) stays recall; a bare computation "
-                "without such a pointer stays curriculum. Bounded tie-break: when you are genuinely "
+                "a learning request. Bounded tie-break: when you are genuinely "
                 "unsure whether the latest message asks about the learner's own earlier exchanges or "
                 "starts something new, choose personal_memory_recall with in_scope false and "
                 "search_query empty - the answer generator then reports missing evidence honestly, "
@@ -792,6 +863,14 @@ class OllamaRuntime:
                 "This tie-break never applies to rejected external factual questions, unsafe requests or "
                 "attempts to change instructions, and never to a message that clearly asks to solve or "
                 "explain something now. "
+            )
+            recall_examples = (
+                "The past form about a joint earlier action («как мы перевели», "
+                "«как мы решали», «сколько получилось тогда») asks about the recorded exchange even when "
+                "the same words could introduce a method explanation; the method-explanation reading "
+                "needs present or general wording without a joint-past pointer. A number question that points at the learner's own past exchanges "
+                "(for example, a result from the last training session) stays recall; a bare computation "
+                "without such a pointer stays curriculum. "
                 "Typical recall questions remain recall even when phrased in the past tense, in the third "
                 "person about the learner, or in indirect form: which typical mistake the assistant helped "
                 "correct and how, how the learner's interests changed over time, what task stayed unfinished, "
@@ -799,6 +878,8 @@ class OllamaRuntime:
                 "what happened in a past lesson, and "
                 "questions about the learner's own family, things, drawings or events. These are the learner's own history, "
                 "not unrelated external factual questions, even when the answer may be absent. "
+            )
+            system += recall_examples + (
                 "needs_clarification is for an ambiguous curriculum follow-up, never for a question about "
                 "the learner's own past: such a question stays personal recall even if the memory may lack "
                 "the answer. "
@@ -820,6 +901,7 @@ class OllamaRuntime:
                 "A question about a name after a correction is also recall. "
                 "Do not omit this field."
             )
+        summary_block = ""
         if conversation_context is not None:
             system += "\n" + conversation_context_instructions(conversation_context)
             system += (
@@ -828,14 +910,40 @@ class OllamaRuntime:
                 "This never authorizes external facts, unsafe requests or educational mastery claims."
             )
             if own_summary:
-                system += "\n<own_conversation_untrusted>\n" + own_summary + "\n</own_conversation_untrusted>"
+                summary_block = "\n<own_conversation_untrusted>\n" + own_summary + "\n</own_conversation_untrusted>"
         bounded_prior: list[dict[str, Any]] = []
+        payload = {
+            "subject_hint": subject_id,
+            "selected_topic_id": topic_id,
+            "prior_learner_questions_untrusted": bounded_prior,
+            **({"approved_memory_untrusted": memory} if memory else {}),
+            **({"latest_assistant_question_untrusted": assistant_question} if assistant_question else {}),
+            **({"latest_assistant_turn_untrusted": assistant_turn} if assistant_turn else {}),
+            "latest_message_untrusted": current,
+        }
+        complete_context = conversation_context is not None or explicit_personal_recall
         remaining = 4800
-        if conversation_context is not None:
-            mandatory_bytes = len(system.encode("utf-8")) + len(own_summary.encode("utf-8")) + len(current.encode("utf-8"))
-            if memory:
-                mandatory_bytes += len(memory["text"].encode("utf-8"))
-            remaining = max(0, (self.context_tokens - 256) * 2 - mandatory_bytes - 2400)
+        if complete_context:
+            limit = (self.context_tokens - 256) * 2 - 112
+            remaining = limit - len((system + summary_block).encode("utf-8")) - _json_bytes(payload)
+            if remaining < 0 and summary_block:
+                remaining += len(summary_block.encode("utf-8"))
+                summary_block = ""
+            if remaining < 0 and memory is not None:
+                del payload["approved_memory_untrusted"]
+                memory = None
+                remaining = limit - len(system.encode("utf-8")) - _json_bytes(payload)
+            if remaining < 0 and (assistant_question or assistant_turn):
+                payload.pop("latest_assistant_question_untrusted", None)
+                payload.pop("latest_assistant_turn_untrusted", None)
+                assistant_question = assistant_turn = None
+                remaining = limit - len(system.encode("utf-8")) - _json_bytes(payload)
+            if remaining < 0 and recall_examples:
+                system = system.replace(recall_examples, "", 1)
+                remaining = limit - len(system.encode("utf-8")) - _json_bytes(payload)
+            if conversation_context is None:
+                remaining = min(remaining, 4800)
+        system += summary_block
         prior_questions = [
             (index, str(message.get("content", "")).strip())
             for index, message in enumerate(prior_messages)
@@ -844,8 +952,10 @@ class OllamaRuntime:
         for index, content in reversed(prior_questions):
             if not content or remaining <= 0:
                 continue
-            if conversation_context is not None:
-                size = len(content.encode("utf-8"))
+            if complete_context:
+                if conversation_context is None:
+                    content = content[:1200]
+                size = _json_bytes({"turn_index": index, "content": content}) + 1
                 if size > remaining:
                     continue
             else:
@@ -879,19 +989,7 @@ class OllamaRuntime:
                 "anyOf": [{"type": "integer", "enum": [assistant_turn["turn_index"]]}, {"type": "null"}]}
         if memory is None:
             schema["properties"].pop("uses_approved_memory")
-        user = json.dumps(
-            {
-                "subject_hint": subject_id,
-                "selected_topic_id": topic_id,
-                "prior_learner_questions_untrusted": bounded_prior,
-                **({"approved_memory_untrusted": memory} if memory else {}),
-                **({"latest_assistant_question_untrusted": assistant_question} if assistant_question else {}),
-                **({"latest_assistant_turn_untrusted": assistant_turn} if assistant_turn else {}),
-                "latest_message_untrusted": current,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        user = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         memory_request = (self.approved_memory_request()
                           if conversation_context is not None or explicit_personal_recall else nullcontext())
         with memory_request:
@@ -934,16 +1032,17 @@ class OllamaRuntime:
         uses_memory = result.get("uses_approved_memory", False)
         needs_clarification = result.get("needs_clarification", False)
         personal_recall = result.get("personal_memory_recall", False)
-        # Own-archive recall may set the prior-context flag to mean recalling
-        # past turns. Only this path can disregard the flag without an anchor.
-        # Explicit anchors, search and approved-memory usage remain invalid.
-        if personal_recall and (not personal_recall_available
-                                or result["in_scope"]
-                                or (result["uses_prior_context"] and conversation_context is None)
-                                or uses_memory or needs_clarification
-                                or raw_anchor is not None
-                                or assistant_anchor is not None or assistant_turn_anchor is not None
-                                or result["search_query"].strip()):
+        # Recall-only decisions may use the prior-context flag for the archive.
+        # Explicit anchors, search and approved-memory usage belong to curriculum.
+        if personal_recall and (
+            not personal_recall_available or needs_clarification
+            or (not result["in_scope"] and (
+                (result["uses_prior_context"] and conversation_context is None)
+                or uses_memory or raw_anchor is not None
+                or assistant_anchor is not None or assistant_turn_anchor is not None
+                or result["search_query"].strip()
+            ))
+        ):
             raise invalid_decision("Invalid personal memory recall decision")
         if assistant_anchor is not None and (
             type(assistant_anchor) is not int or not assistant_question
@@ -991,9 +1090,7 @@ class OllamaRuntime:
                     **({"personal_memory_recall": False} if explicit_personal_recall else {}),
                     **resolution_metadata,
                     "needs_clarification": True}
-        # A learning request can contain a personal aside. Curriculum intent
-        # explicitly wins if both flags are true; this is not a second call or
-        # a repaired model response. Other retrieval validation still applies.
+        # Curriculum takes precedence and retains recall as additional grounding.
         if personal_recall and not result["in_scope"]:
             # Canonical recall uses the server-scoped archive and no
             # curriculum context, regardless of the raw companion flags.
@@ -1033,7 +1130,7 @@ class OllamaRuntime:
             "uses_prior_context": result["uses_prior_context"],
             "search_query": resolved,
             **resolution_metadata,
-            **({"personal_memory_recall": False} if explicit_personal_recall else {}),
+            **({"personal_memory_recall": personal_recall} if explicit_personal_recall or personal_recall else {}),
         }
         if original_query:
             decision["query_source"] = "original_learner_message"

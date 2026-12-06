@@ -34,6 +34,11 @@ LEARNER = "zvezdin-artem"
 TOPIC = "math.g3.geometry.point_line_ray_segment"
 
 
+@pytest.fixture(autouse=True)
+def use_local_material_bank(monkeypatch):
+    monkeypatch.setattr("pipeline.retrieval.DATABASE_URL", "")
+
+
 def _model_reply(task_count=3, hint_count=2, topic_id=TOPIC):
     return {
         "topic_id": topic_id,

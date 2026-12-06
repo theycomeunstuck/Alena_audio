@@ -113,15 +113,21 @@ LESSON_START_REQUEST = (
 )
 
 
+def guided_prompt_blocks(profile: dict, lesson_context: str, guided_mode: bool) -> dict[str, str]:
+    lesson_mode = ("Активен: проводи подготовленный урок по шагам."
+                   if guided_mode else "Свободный учебный диалог.")
+    return {
+        "base": GUIDED_CHAT_SYSTEM_PROMPT.replace("{lesson_mode}", lesson_mode),
+        "profile": "\n\nПрофиль ребёнка (JSON): " + json.dumps(profile, ensure_ascii=False),
+        "lesson": "\n\nТекущий урок (если уже создан):\n" + (lesson_context[:12000] or "Урок ещё не создан."),
+    }
+
+
 def guided_messages(profile: dict, lesson_context: str, guided_mode: bool,
                     history: list[dict[str, str]], question: str) -> list[dict[str, str]]:
     """Build the guided chat messages with the server-owned lesson context."""
-    lesson_mode = ("Активен: проводи подготовленный урок по шагам."
-                   if guided_mode else "Свободный учебный диалог.")
-    system = GUIDED_CHAT_SYSTEM_PROMPT.replace("{lesson_mode}", lesson_mode)
-    system += "\n\nПрофиль ребёнка (JSON): " + json.dumps(profile, ensure_ascii=False)
-    system += "\n\nТекущий урок (если уже создан):\n" + (lesson_context[:12000] or "Урок ещё не создан.")
-    messages = [{"role": "system", "content": system}]
+    blocks = guided_prompt_blocks(profile, lesson_context, guided_mode)
+    messages = [{"role": "system", "content": "".join(blocks.values())}]
     for turn in history:
         messages.append({"role": turn["role"], "content": turn["content"]})
     messages.append({"role": "user", "content": question})

@@ -146,7 +146,7 @@ def make_service(store, accounts, *, model_call=None, runtime=None):
     return UnifiedMemoryService(store, runtime or HashRuntime(), model_call=model_call)
 
 
-def load_archive(store, history_id):
+def load_archive(store, history_id, *, additional_sessions=()):
     """Create accounts for a fresh synthetic learner and load the archive."""
     import copy
     teacher = store.create_account(f"r2q-{history_id}-teacher@synthetic.test", "Teacher",
@@ -163,6 +163,7 @@ def load_archive(store, history_id):
                                            "Student", hash_password("R2 quality password 123"),
                                            learner_id, teacher["id"])
     history = load_history_file(history_id)
+    history["sessions"].extend(additional_sessions)
     mapping = load_history(store, history, learner_id=learner_id,
                            student_actor_id=student["id"], teacher_actor_id=teacher["id"])
     return {"learner_id": learner_id, "teacher": teacher, "student": student,
@@ -233,7 +234,13 @@ def test_oversized_history_exceeds_the_model_window(unified_store):
 
 def test_gold_keys_resolve_and_seven_day_view_holds(unified_store):
     """The immutable mapping resolves and the old facts sit outside 7 active days."""
-    archive = load_archive(unified_store, "r2-mem-a")
+    # Six frozen days include both old facts. Add three newer days so both drop out.
+    recent_sessions = [
+        {"session_key": f"rolling-day-{day}", "topic_id": TOPIC, "day_offset": -day,
+         "start_hour": 12, "turns": [{"key": f"rolling-turn-{day}", "text": "Продолжим урок."}]}
+        for day in (4, 3, 2)
+    ]
+    archive = load_archive(unified_store, "r2-mem-a", additional_sessions=recent_sessions)
     for question in MANIFEST["questions"]:
         if question["history_id"] != "r2-mem-a":
             continue
@@ -242,6 +249,7 @@ def test_gold_keys_resolve_and_seven_day_view_holds(unified_store):
     messages = unified_store.get_own_conversation_messages(
         archive["learner_id"], archive["student"]["id"], limit=10000, active_day_limit=7)
     recent_ids = {message["source_id"] for message in messages}
+    assert len({message["activity_day"] for message in messages}) == 7
     all_messages = unified_store.get_own_conversation_messages(
         archive["learner_id"], archive["student"]["id"], limit=10000, active_day_limit=None)
     assert len(all_messages) > len(messages), "the archive spans more than seven active days"

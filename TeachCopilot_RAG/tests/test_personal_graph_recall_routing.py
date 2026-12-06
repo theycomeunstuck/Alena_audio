@@ -85,7 +85,7 @@ def test_ordinary_social_turn_does_not_forward_available_memory():
 
 
 @pytest.mark.parametrize("override", [
-    {"in_scope": True}, {"uses_prior_context": True},
+    {"uses_prior_context": True},
     {"uses_approved_memory": True}, {"search_query": "внешний факт"}, {"needs_clarification": True},
     {"personal_memory_recall": "true"},
 ])

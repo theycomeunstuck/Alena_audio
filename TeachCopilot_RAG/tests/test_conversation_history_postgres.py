@@ -76,7 +76,8 @@ def test_timezones_capture_once_and_history_is_append_only(history_store):
     assert messages[1]["usage"] == "context_only"
     assert messages[0]["pair_source_id"] == messages[1]["pair_source_id"] == first["source_id"]
     before = [(message["source_id"], message["text"], message["created_at"], message["activity_day"]) for message in messages]
-    for column, value in (("content", "Changed"), ("event_timezone", "UTC"), ("activity_timezone", "UTC")):
+    for column, value in (("content", "Changed"), ("event_timezone", "UTC"),
+                          ("activity_timezone", "Etc/GMT-3")):
         with pytest.raises(psycopg2.errors.CheckViolation):
             with store._connect() as conn, conn.cursor() as cur:
                 cur.execute("UPDATE teachcopilot.memory_sources SET " + column + "=%s WHERE id=%s",

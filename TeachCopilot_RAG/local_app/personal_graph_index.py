@@ -14,6 +14,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .memory_epoch import MemoryErasedDuringProcessing, memory_publication
 from .memory_response_journal import database_fingerprint
 
 
@@ -307,6 +308,41 @@ def find_ready_personal_graph_index(dsn, learner_id, snapshot_fingerprint, lesso
     return {"run_id": row[0], "manifest": row[1]} if row else None
 
 
+def _personal_graph_driver(settings):
+    from neo4j import GraphDatabase
+    from .memory_ported.personal_memory_lab.backends import NEO4J_URI
+
+    password = Path(settings.personal_graph_password_file).read_text(encoding="utf-8").strip()
+    if not password:
+        raise ValueError("personal graph password is unavailable")
+    return GraphDatabase.driver(NEO4J_URI, auth=("neo4j", password), connection_timeout=3,
+                                connection_acquisition_timeout=5, max_transaction_retry_time=0)
+
+
+def purge_personal_graph_groups(settings, learner_id, run_ids):
+    """Best-effort purge of the exact groups from the erased registry and archive."""
+    from .memory_ported.personal_memory_lab.backends import scope
+
+    return purge_graph_group_ids(settings, [scope(run_id, learner_id) for run_id in sorted(set(run_ids))])
+
+
+def purge_graph_group_ids(settings, group_ids):
+    if not group_ids:
+        return {"status": "no_groups", "groups": 0, "failed_group_ids": []}
+
+    completed = 0
+    try:
+        with _personal_graph_driver(settings) as driver:
+            for group_id in group_ids:
+                driver.execute_query("MATCH (node {group_id: $group_id}) DETACH DELETE node",
+                                     group_id=group_id, database_="neo4j")
+                completed += 1
+    except Exception:
+        # Report exact opaque scopes for follow-up after the registry is gone.
+        return {"status": "failed", "groups": completed, "failed_group_ids": group_ids[completed:]}
+    return {"status": "purged", "groups": len(group_ids), "failed_group_ids": []}
+
+
 async def validate_ready_personal_graph_index(*, dsn, run_id, learner_id, snapshot_fingerprint,
                                               lessons, runtime, archive, graph,
                                               approved_config_fingerprint, approved_manifest):
@@ -341,9 +377,11 @@ async def validate_ready_personal_graph_index(*, dsn, run_id, learner_id, snapsh
 
 async def ensure_personal_graph_index(*, dsn, learner_id, job_id, snapshot_fingerprint, lessons,
                                       runtime, archive, graph, adapter, config_fingerprint,
-                                      current_snapshot=None, lease_seconds=600):
+                                      current_snapshot=None, lease_seconds=600, epoch_store=None,
+                                      memory_epoch=None, purge_settings=None):
     """Return an existing verified scope or build a fresh, fenced scope."""
-    from local_app.memory_ported.personal_memory_lab.backends import lesson_text
+    from local_app.memory_ported.personal_memory_lab.archive import Archive
+    from local_app.memory_ported.personal_memory_lab.backends import GraphitiAdapter, lesson_text, scope
     from local_app.memory_ported.personal_memory_lab.chunks import lesson_chunks
     if not all(isinstance(x, str) and x for x in (learner_id, str(job_id), snapshot_fingerprint, config_fingerprint)):
         raise ValueError('Index identity is incomplete')
@@ -352,13 +390,27 @@ async def ensure_personal_graph_index(*, dsn, learner_id, job_id, snapshot_finge
     if len({x['lesson_id'] for x in lessons}) != len(lessons):
         raise ValueError('Duplicate lessons')
     key = (database_fingerprint(dsn), learner_id, snapshot_fingerprint, _hash(lessons), config_fingerprint)
+
+    def publish(write, *args):
+        with memory_publication(epoch_store, learner_id, memory_epoch):
+            return write(*args)
+
+    def check_epoch():
+        with memory_publication(epoch_store, learner_id, memory_epoch):
+            pass
+
+    if isinstance(archive, Archive):
+        archive.memory_epoch = memory_epoch
+    if isinstance(adapter, GraphitiAdapter) and memory_epoch is not None:
+        adapter.check_publication = check_epoch
+
     async def check_snapshot():
         if current_snapshot is not None:
             value = await asyncio.to_thread(current_snapshot)
             if value != snapshot_fingerprint:
                 raise ValueError('source snapshot changed during personal graph indexing')
     while True:
-        row = await asyncio.to_thread(_claim, dsn, key, job_id, lease_seconds)
+        row = await asyncio.to_thread(publish, _claim, dsn, key, job_id, lease_seconds)
         run_id = row['run_id']
         if row['state'] == 'building':
             await asyncio.sleep(min(2, lease_seconds / 3))
@@ -369,6 +421,7 @@ async def ensure_personal_graph_index(*, dsn, learner_id, job_id, snapshot_finge
                 await asyncio.to_thread(_invalidate, dsn, run_id)
                 continue
             await check_snapshot()
+            await asyncio.to_thread(check_epoch)
             return {'run_id': run_id, 'reused': True, 'manifest': manifest}
         break
     token = row['token']
@@ -384,29 +437,39 @@ async def ensure_personal_graph_index(*, dsn, learner_id, job_id, snapshot_finge
                 lost.set()
                 return
     task = asyncio.create_task(heartbeat())
+    ingest_started = False
     try:
         for lesson in lessons:
             if lost.is_set():
                 raise RuntimeError('personal graph index lease lost')
-            await asyncio.to_thread(archive.put, run_id, learner_id, lesson)
+            await asyncio.to_thread(publish, archive.put, run_id, learner_id, lesson)
             parts = lesson_chunks(lesson, max_bytes=1800, hard_max_bytes=6000)
             vectors = []
             for start in range(0, len(parts), 16):
                 vectors.extend(await asyncio.to_thread(runtime.embed_many, [lesson_text(p) for p in parts[start:start+16]]))
-            await asyncio.to_thread(archive.put_chunks, run_id, learner_id, lesson, parts, vectors)
+            await asyncio.to_thread(publish, archive.put_chunks, run_id, learner_id, lesson, parts, vectors)
+            await asyncio.to_thread(check_epoch)
+            ingest_started = True
             await adapter.ingest(run_id, learner_id, lesson)
+            await asyncio.to_thread(check_epoch)
         manifest = await _health(archive, graph, run_id, learner_id, lessons, dsn=dsn)
         if manifest is None:
             raise RuntimeError('personal graph index verification failed')
         await check_snapshot()
         if hasattr(runtime, 'check_model_identities'):
             await asyncio.to_thread(runtime.check_model_identities)
-        if lost.is_set() or not await asyncio.to_thread(_finish, dsn, run_id, token, 'ready', manifest):
+        if lost.is_set() or not await asyncio.to_thread(publish, _finish, dsn, run_id, token, 'ready', manifest):
             raise RuntimeError('personal graph index lease lost')
         return {'run_id': run_id, 'reused': False, 'manifest': manifest}
     except BaseException:
         try:
-            await asyncio.to_thread(_finish, dsn, run_id, token, 'uncertain', {})
+            await asyncio.to_thread(publish, _finish, dsn, run_id, token, 'uncertain', {})
+        except MemoryErasedDuringProcessing:
+            if ingest_started:
+                from .memory_erasure import retry_late_graph_group
+                await asyncio.to_thread(retry_late_graph_group, epoch_store, purge_settings,
+                                        learner_id, scope(run_id, learner_id))
+            raise
         except Exception:
             pass
         raise

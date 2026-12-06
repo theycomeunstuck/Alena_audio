@@ -85,7 +85,7 @@ def test_disabled_memory_stays_out_of_resolver_and_real_rag_prompt(monkeypatch):
     for old_value in ("PRIVATE_OLD_USER_MESSAGE", "PRIVATE_OLD_ASSISTANT_REPLY", "PRIVATE_INTEREST",
                       "PRIVATE_PROFILE", "PRIVATE_SUMMARY", "FORGED HISTORICAL ANSWER", "FORGED SUMMARY"):
         assert old_value not in sent
-    assert refreshes == [True]
+    assert refreshes == []
 
 
 def test_disabled_memory_stays_out_of_the_real_social_chat_prompt(monkeypatch):
@@ -121,4 +121,4 @@ def test_disabled_memory_stays_out_of_the_real_social_chat_prompt(monkeypatch):
     for old_value in ("PRIVATE_OLD_USER_MESSAGE", "PRIVATE_OLD_ASSISTANT_REPLY", "PRIVATE_INTEREST",
                       "PRIVATE_PROFILE", "PRIVATE_SUMMARY", "FORGED HISTORICAL ANSWER", "FORGED SUMMARY"):
         assert old_value not in sent
-    assert refreshes == [True]
+    assert refreshes == []

@@ -9,7 +9,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
@@ -52,6 +52,21 @@ def learner_local_day(store, learner_id: str, *, now: datetime | None = None) ->
             pass
     from zoneinfo import ZoneInfo
     return (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(zone)).date()
+
+
+# A teacher note written for several learners may describe any of them.
+GROUP_NOTE_ARCHIVE = {
+    "written": False, "reason": "group_note",
+    "message": ("Заметка написана для нескольких учеников и не сохраняется в личные архивы. "
+                "Изменения профилей применяются как обычно. Чтобы наблюдение осталось в архиве, "
+                "запишите отдельную заметку об одном ученике."),
+}
+
+
+def _proposal_archive_notice(proposal) -> dict:
+    from local_app.memory_store import is_group_note
+    group = is_group_note((proposal or {}).get("metadata"))
+    return {"personal_archive": dict(GROUP_NOTE_ARCHIVE)} if group else {}
 
 
 # Chat admission polling parks one threadpool thread per waiter for up to 180 s
@@ -194,6 +209,42 @@ def _redact_teacher_fields(value: Any) -> Any:
     return value
 
 
+def _redact_source_ref(ref: Any) -> Any:
+    if isinstance(ref, list):
+        return [_redact_source_ref(item) for item in ref]
+    if not isinstance(ref, dict):
+        return ref
+    blocked = {"text", "quote", "evidence_text", "content", "tutor_notes", "teacher_notes", "teacher_note"}
+    return {key: _redact_source_ref(item) for key, item in ref.items()
+            if str(key).lower() not in blocked}
+
+
+def _redact_fast_memory_item(item: Any) -> Any:
+    if isinstance(item, list):
+        return [_redact_fast_memory_item(value) for value in item]
+    if not isinstance(item, dict):
+        return item
+    blocked = {"evidence", "notes", "tutor_notes", "teacher_notes", "teacher_note"}
+    cleaned: dict[str, Any] = {}
+    for key, value in item.items():
+        if str(key).lower() in blocked:
+            continue
+        cleaned[key] = (_redact_source_ref(value) if str(key).lower() == "source_refs"
+                        else _redact_fast_memory_item(value))
+    return cleaned
+
+
+def _student_fast_memory_projection(fast: dict) -> dict:
+    """Student-safe projection of fast_memory without teacher diagnostics or quote texts."""
+    if not isinstance(fast, dict):
+        return fast
+    projected = dict(fast)
+    learning = fast.get("learning")
+    if isinstance(learning, dict):
+        projected["learning"] = {key: learning[key] for key in ("goals", "unfinished") if key in learning}
+    return _redact_teacher_fields(_redact_fast_memory_item(projected))
+
+
 def _validate_learner_card(card: dict, learner_id: str, store) -> None:
     from pipeline.learner_context import load_learner_data_tools
     if not isinstance(card, dict) or card.get("learner_id") != learner_id:
@@ -277,6 +328,27 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         raise ValueError("memory_trace_sink must be a callable or None")
     app.state.memory_trace_sink = memory_trace_sink
 
+    def personal_memory_enabled() -> bool:
+        return bool(_value(settings, "personal_memory_enabled", default=True))
+
+    def derived_memory_required() -> None:
+        """The switch covers everything derived from the archive: no reads, no writes."""
+        if not personal_memory_enabled():
+            raise HTTPException(status_code=503, detail="personal memory is disabled")
+
+    def recall_budget_bytes(budget_bytes: int | None = None) -> int:
+        from local_app.personal_memory_contract import personal_memory_budgets
+        context_tokens = getattr(app.state.runtime, "context_tokens", None)
+        if context_tokens is None:
+            context_tokens = _value(settings, "context_tokens", default=8192)
+        try:
+            _, recall_limit = personal_memory_budgets(int(context_tokens))
+        except (TypeError, ValueError):
+            recall_limit = 4000
+        if budget_bytes is not None:
+            recall_limit = min(recall_limit, budget_bytes)
+        return recall_limit
+
     def unified_service():
         """Resolve the unified memory facade on first use, cache afterwards."""
         if app.state.unified_memory is None:
@@ -337,6 +409,11 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
             raise HTTPException(status_code=403, detail="teacher role required")
         return user
 
+    def student_only(user: dict = Depends(require_user)) -> dict:
+        if _role(user) != "student":
+            raise HTTPException(status_code=403, detail="student role required")
+        return user
+
     def autonomous_division_allowed(user: dict) -> bool:
         accounts = _value(settings, "autonomous_division_account_ids")
         return (_value(settings, "autonomous_division_enabled", default=False) is True
@@ -351,14 +428,27 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         if not autonomous_division_allowed(user):
             raise HTTPException(status_code=404, detail="autonomous division is not enabled for this account")
 
+    def reject_erased_learner(user: dict, learner_id: str) -> None:
+        was_erased = getattr(store, "learner_fully_erased", None)
+        if callable(was_erased) and was_erased(learner_id, _account_id(user), admin=_role(user) == "admin"):
+            raise HTTPException(status_code=404, detail="ученик не найден")
+
+    def teacher_for_learner(learner_id: str, user: dict = Depends(require_user)) -> dict:
+        if _role(user) == "admin":
+            reject_erased_learner(user, learner_id)
+        return teacher(user)
+
     def access(user: dict, learner_id: str) -> None:
         if _role(user) == "student":
             if student_learner_id(user) != learner_id or not store.authorize_learner_access(_account_id(user), learner_id):
                 raise HTTPException(status_code=403, detail="learner access denied")
         elif _role(user) == "teacher":
             if not store.authorize_learner_access(_account_id(user), learner_id):
+                reject_erased_learner(user, learner_id)
                 raise HTTPException(status_code=403, detail="learner access denied")
         else:
+            if _role(user) == "admin":
+                reject_erased_learner(user, learner_id)
             raise HTTPException(status_code=403, detail="role is not allowed")
 
     def student_learner_id(user: dict) -> str | None:
@@ -387,7 +477,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         return {"display_timezone": zone or DEFAULT_DISPLAY_TIMEZONE}
 
     def refresh_conversation_memory(learner_id: str, actor_id: str) -> None:
-        if not conversation_memory_available():
+        if not personal_memory_enabled() or not conversation_memory_available():
             return
         from local_app.hierarchical_memory import build_conversation_memory
         try:
@@ -446,10 +536,21 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         method: Literal["profile_only", "tail", "summary", "structured", "structured_v2", "personal_graph", "personal_memory"] = "tail"
         expected_revision: int | None = Field(default=None, ge=1)
 
+    class MemoryEraseRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        confirm_learner_id: str = Field(..., min_length=1, max_length=100)
+        full: StrictBool = False
+
     class LearningSessionRequest(BaseModel):
         topic_id: str | None = Field(default=None, max_length=180)
         client_session_id: str | None = Field(default=None, max_length=180)
         mode: Literal["standard", "autonomous_division"] = "standard"
+
+    class ExchangeRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        client_message_id: str = Field(..., min_length=1, max_length=180)
+        student_text: str = Field(..., min_length=1, max_length=4000)
+        assistant_text: str = Field(..., max_length=8000)
 
     class MemoryConfirmRequest(BaseModel):
         expected_revision: int = Field(..., ge=1)
@@ -594,11 +695,10 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     @app.post("/learners/{learner_id}/next-step", status_code=202)
     def prepare_next_step(learner_id: str, request: NextStepRequest, user: dict = Depends(teacher)):
         access(user, learner_id)
+        derived_memory_required()
         memory_available()
         if request.method == "personal_graph" and not _value(settings, "experimental_personal_graph_enabled", default=False):
             raise HTTPException(status_code=503, detail="experimental personal graph is disabled")
-        if request.method == "personal_memory" and not _value(settings, "personal_memory_enabled", default=False):
-            raise HTTPException(status_code=503, detail="personal memory is disabled")
         try:
             job = store.enqueue_memory_job(learner_id, request.topic_id, "next_step", {},
                 _account_id(user), expected_revision=request.expected_revision, method=request.method)
@@ -613,12 +713,16 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         if not job:
             raise HTTPException(status_code=404, detail="memory job not found")
         access(user, job["learner_id"])
+        progress = {key: job.get(key) for key in ("job_id", "learner_id", "kind", "status")}
         if _role(user) != "teacher":
             # Student sessions may inspect update progress, never raw teacher
             # sources, extracted records or diagnostics from another workflow.
             if job["kind"] != "memory_update":
                 raise HTTPException(status_code=403, detail="teacher role required")
-            return {key: job.get(key) for key in ("job_id", "learner_id", "kind", "status")}
+            return progress
+        from local_app.memory_service import DERIVED_JOB_KINDS
+        if job["kind"] in DERIVED_JOB_KINDS and not personal_memory_enabled():
+            return {**progress, "result": None, "error": None, "detail": "personal memory is disabled"}
         return job
 
     @app.get("/learners/{learner_id}/memory")
@@ -633,12 +737,14 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 include_personal_graph_snapshot=include_personal_graph_snapshot)
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail="personal graph source snapshot is unavailable") from exc
+        if not personal_memory_enabled():
+            result = {**result, "versions": []}
         catalog = store.catalog()
         titles = {key: [{**item, "topic_title": _topic_title(item.get("topic_id"), catalog)}
                         for item in result.get(key, [])]
                   for key in ("sources", "versions", "personal_graph_sources") if key in result}
         summaries = None
-        if _value(settings, "personal_memory_enabled", default=False):
+        if personal_memory_enabled():
             from local_app.memory_service import session_summary_views
             try:
                 summaries = session_summary_views(store, learner_id)
@@ -646,8 +752,56 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 logger.warning("Session summaries unavailable (%s)", type(exc).__name__)
                 raise HTTPException(status_code=503, detail="session summaries are unavailable") from exc
         return {**result, **titles,
-                "default_method": "personal_memory" if _value(settings, "personal_memory_enabled", default=False) else "tail",
+                "default_method": "personal_memory" if personal_memory_enabled() else "tail",
                 "session_summaries": summaries, "human_reviewed": False}
+
+    @app.get("/learners/{learner_id}/history/export", response_class=Response)
+    def export_learner_history(learner_id: str, format: Literal["json", "md"] = "json",
+                               date_from: date | None = Query(default=None, alias="from"),
+                               date_to: date | None = Query(default=None, alias="to"),
+                               offset: int = Query(default=0, ge=0),
+                               limit: int | None = Query(default=None, ge=1, le=100),
+                               user: dict = Depends(require_user)):
+        if _role(user) not in ("teacher", "admin"):
+            raise HTTPException(status_code=403, detail="teacher or admin role required")
+        try:
+            content = must_unified().history_export(learner_id, _account_id(user), format=format,
+                date_from=date_from, date_to=date_to, offset=offset, limit=limit,
+                include_derived=personal_memory_enabled())
+        except Exception as exc:
+            unified_error(exc)
+        media_type = "text/markdown" if format == "md" else "application/json"
+        return Response(content, media_type=media_type, headers={
+            "Content-Disposition": f'attachment; filename="learner-history.{format}"',
+            "Cache-Control": "no-store",
+        })
+
+    @app.post("/learners/{learner_id}/memory/erase")
+    def erase_learner_memory(learner_id: str, request: MemoryEraseRequest, user: dict = Depends(require_user)):
+        from local_app.config import Settings
+        from local_app.memory_erasure import retry_memory_erasure
+
+        if _role(user) not in ("teacher", "admin"):
+            raise HTTPException(status_code=403, detail="teacher or admin role required")
+        actor_id = _account_id(user)
+        chat_path = (app.state.chat_response_journal.path if app.state.chat_response_journal is not None
+                     else _value(settings, "chat_response_journal_path"))
+        try:
+            result = store.erase_learner_memory(learner_id, actor_id,
+                confirm_learner_id=request.confirm_learner_id, full=request.full,
+                memory_journal_path=_value(settings, "memory_response_journal_path",
+                                           default=Settings.memory_response_journal_path),
+                chat_journal_path=chat_path)
+        except (KeyError, PermissionError, ValueError) as exc:
+            memory_error(exc)
+
+        external = retry_memory_erasure(store, settings, learner_id)
+        logger.warning(
+            "learner_memory_erased learner_id=%r actor_id=%s full=%s rows=%d chat=%s worker=%s graph=%s",
+            learner_id, actor_id, request.full, sum(result["deleted"].values()),
+            external["chat_journal"]["status"], external["memory_journal"]["status"], external["neo4j"]["status"])
+        return {"learner_id": learner_id, "full": request.full, "deleted": result["deleted"],
+                **external}
 
     @app.post("/learners/{learner_id}/memory/sources/{source_id}/corrections", status_code=202)
     def correct_memory_source(learner_id: str, source_id: str, request: MemoryCorrectionRequest,
@@ -668,6 +822,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     def confirm_memory(learner_id: str, version_id: str, request: MemoryConfirmRequest,
                        user: dict = Depends(teacher)):
         access(user, learner_id)
+        derived_memory_required()
         memory_available()
         try:
             if request.allow_full_archive != request.reviewed_full_archive:
@@ -719,6 +874,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         {ready: false, reason} without exposing DSNs, passwords or file paths.
         """
         access(user, learner_id)
+        derived_memory_required()
         memory_available()
         from local_app.memory_store import get_learner_memory_snapshot
         try:
@@ -742,7 +898,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         except (TypeError, ValueError):
             selection_budget, memory_budget = None, None
         flags = {
-            "personal_memory_enabled": bool(_value(settings, "personal_memory_enabled", default=False)),
+            "personal_memory_enabled": personal_memory_enabled(),
             "retrieval_mode": _value(settings, "personal_memory_retrieval_mode", default="hybrid"),
             "memory_graph_channel": bool(_value(settings, "memory_graph_channel", default=False)),
             "experimental_personal_graph_enabled": bool(_value(settings, "experimental_personal_graph_enabled", default=False)),
@@ -816,6 +972,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         no draft scope is ever exposed.
         """
         access(user, learner_id)
+        derived_memory_required()
         memory_available()
         text = q.strip()
         if not text:
@@ -937,6 +1094,36 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         except Exception as exc:
             memory_error(exc)
 
+    @app.post("/learners/{learner_id}/learning-sessions/{learning_session_id}/exchanges", status_code=201)
+    def record_exchange(learner_id: str, learning_session_id: str, request: ExchangeRequest,
+                        user: dict = Depends(student_only)):
+        """Archive a turn whose answer an external tutor generated itself; no model call."""
+        from local_app.memory_store import ChatTurnConflict
+        access(user, learner_id)
+        memory_available()
+        session = store.get_learning_session(learning_session_id, learner_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="learning session not found for this learner")
+        if str(session.get("actor_id")) != _account_id(user):
+            raise HTTPException(status_code=403, detail="learning session belongs to another account")
+        if session.get("session_mode", "standard") != "standard":
+            raise HTTPException(status_code=409, detail="exchanges need a standard learning session")
+        if session.get("status") != "active":
+            raise HTTPException(status_code=409, detail="learning session is already completed")
+        try:
+            options = {}
+            if callable(getattr(store, "get_account_display_timezone", None)):
+                options["event_timezone"] = account_profile(user)["display_timezone"]
+            result = store.record_chat_exchange(str(session["id"]), learner_id, request.client_message_id,
+                request.student_text, request.assistant_text, _account_id(user), **options)
+        except ChatTurnConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            memory_error(exc)
+        if not result["replayed"]:
+            refresh_conversation_memory(learner_id, _account_id(user))
+        return JSONResponse(status_code=200 if result["replayed"] else 201, content=result)
+
     @app.get('/learners/{learner_id}/guided-division')
     def guided_division_context(learner_id: str, topic_id: str, learning_session_id: str | None = None,
                                 protocol: str = "guided-division-v1",
@@ -971,7 +1158,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
             result = store.complete_learning_session(learning_session_id, session["learner_id"], _account_id(user))
         except Exception as exc:
             memory_error(exc)
-        if _value(settings, "personal_memory_enabled", default=False):
+        if personal_memory_enabled():
             from local_app.memory_service import session_summary_views
             try:
                 summaries = session_summary_views(store, session["learner_id"])
@@ -988,18 +1175,21 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         # facade processes the session owner's sources even when a teacher
         # requested the completion; the idempotency key keeps replays of the
         # same completion from duplicating extraction.
-        if unified_service() is not None and session.get("session_mode", "standard") == "standard":
-            try:
-                store.enqueue_memory_job(session["learner_id"], session.get("topic_id") or "general",
-                    "session_process",
-                    payload={"learning_session_id": str(learning_session_id),
-                             "client_request_id": f"on-complete:{learning_session_id}"},
-                    actor_id=_account_id(user),
-                    idempotency_key=f"session-process:{learning_session_id}:on-complete")
-                result["session_processing_status"] = "queued"
-            except Exception as exc:
-                logger.warning("Session processing enqueue failed (%s)", type(exc).__name__)
-                result["session_processing_status"] = "enqueue_failed"
+        if session.get("session_mode", "standard") == "standard":
+            if not personal_memory_enabled():
+                result["session_processing_status"] = "disabled"
+            elif unified_service() is not None:
+                try:
+                    store.enqueue_memory_job(session["learner_id"], session.get("topic_id") or "general",
+                        "session_process",
+                        payload={"learning_session_id": str(learning_session_id),
+                                 "client_request_id": f"on-complete:{learning_session_id}"},
+                        actor_id=_account_id(user),
+                        idempotency_key=f"session-process:{learning_session_id}:on-complete")
+                    result["session_processing_status"] = "queued"
+                except Exception as exc:
+                    logger.warning("Session processing enqueue failed (%s)", type(exc).__name__)
+                    result["session_processing_status"] = "enqueue_failed"
         return result
 
     # Unified lesson workflow endpoints (client B). Lesson records, lesson
@@ -1018,7 +1208,24 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         from local_app.unified_app import unified_http_error
         unified_http_error(exc)
 
-    def _guided_lesson_context(learner_id: str, actor_id: str, session_id: str) -> dict:
+    def _fast_memory_for_user(service, learner_id: str, user: dict, session_id: str | None):
+        fast = service.fast_memory(learner_id, _account_id(user), session_id=session_id)
+        return fast if _role(user) == "teacher" else _student_fast_memory_projection(fast)
+
+    def _requested_fast_memory(learner_id: str, user: dict, session_id: str | None) -> dict:
+        """Fast memory for a read request; a student may name only an own session."""
+        if (_role(user) == "student" and session_id is not None
+                and callable(getattr(store, "get_learning_session", None))):
+            session = store.get_learning_session(session_id, learner_id)
+            if session is not None and str(session.get("actor_id")) != _account_id(user):
+                raise HTTPException(status_code=403, detail="learning session belongs to another account")
+        service = must_unified()
+        try:
+            return _fast_memory_for_user(service, learner_id, user, session_id)
+        except Exception as exc:
+            unified_error(exc)
+
+    def _guided_lesson_context(learner_id: str, user: dict, session_id: str) -> dict:
         """Resolve the server-owned guided-lesson inputs for one chat turn.
 
         The lesson always uses the student projection: teacher answer keys
@@ -1028,12 +1235,14 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         tasks.
         """
         service = must_unified()
+        actor_id = _account_id(user)
         try:
             state = service.lesson_state(learner_id, actor_id, session_id)
             if not state or not state.get("lesson_id"):
                 raise HTTPException(status_code=409, detail="guided lesson requires an attached lesson")
             lesson = service.get_lesson(learner_id, actor_id, str(state["lesson_id"]), audience="student")
-            fast = service.fast_memory(learner_id, actor_id, session_id=session_id)
+            fast = (_fast_memory_for_user(service, learner_id, user, session_id)
+                    if personal_memory_enabled() else None)
         except Exception as exc:
             unified_error(exc)
         tasks = None
@@ -1233,6 +1442,8 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     def process_learning_session(learner_id: str, learning_session_id: str,
                                  request: SessionProcessRequest, user: dict = Depends(require_user)):
         access(user, learner_id)
+        if not personal_memory_enabled():
+            raise HTTPException(status_code=503, detail="personal memory is disabled")
         memory_available()
         session = store.get_learning_session(learning_session_id, learner_id)
         if not session:
@@ -1262,6 +1473,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     def session_processing_result(learner_id: str, learning_session_id: str,
                                   user: dict = Depends(require_user)):
         access(user, learner_id)
+        derived_memory_required()
         service = must_unified()
         try:
             return service.processing_result(learner_id, _account_id(user), learning_session_id)
@@ -1269,8 +1481,9 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
             unified_error(exc)
 
     @app.get("/learners/{learner_id}/memory-changes")
-    def list_memory_changes(learner_id: str, user: dict = Depends(teacher)):
+    def list_memory_changes(learner_id: str, user: dict = Depends(teacher_for_learner)):
         access(user, learner_id)
+        derived_memory_required()
         service = must_unified()
         try:
             return service.list_changes(learner_id, _account_id(user))
@@ -1279,8 +1492,9 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
 
     @app.post("/learners/{learner_id}/memory-changes/review")
     def review_memory_changes(learner_id: str, request: ChangeReviewRequest,
-                              user: dict = Depends(teacher)):
+                              user: dict = Depends(teacher_for_learner)):
         access(user, learner_id)
+        derived_memory_required()
         service = must_unified()
         allowed_actions = {"accept", "reject", "revert"}
         if any(not isinstance(action, dict) or set(action) != {"id", "action"}
@@ -1292,6 +1506,93 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 expected_revision=request.expected_revision, request_id=request.request_id)
         except Exception as exc:
             unified_error(exc)
+
+    @app.get("/learners/{learner_id}/fast-memory")
+    def read_fast_memory(learner_id: str,
+                         learning_session_id: str | None = Query(default=None, min_length=1, max_length=180),
+                         user: dict = Depends(require_user)):
+        access(user, learner_id)
+        derived_memory_required()
+        return _requested_fast_memory(learner_id, user, learning_session_id)
+
+    @app.get("/learners/{learner_id}/memory/context")
+    def read_memory_context(learner_id: str,
+                            learning_session_id: str | None = Query(default=None, min_length=1, max_length=180),
+                            q: str | None = Query(default=None, min_length=1, max_length=2000),
+                            budget: int | None = Query(default=None, ge=1),
+                            user: dict = Depends(student_only)):
+        """The student's own memory for the prompt of a tutor that generates answers itself."""
+        access(user, learner_id)
+        derived_memory_required()
+        text = None if q is None else q.strip()
+        if text == "":
+            raise HTTPException(status_code=422, detail="recall query cannot be blank")
+        fast = _requested_fast_memory(learner_id, user, learning_session_id)
+        applied_budget = recall_budget_bytes(budget)
+        recall = None
+        if text is not None:
+            service = must_unified()
+            try:
+                # A student account always gets the student audience.
+                recalled = service.recall(learner_id, _account_id(user), text, budget_bytes=applied_budget)
+            except Exception as exc:
+                unified_error(exc)
+            recall = {
+                "system_text": recalled.get("system_text", ""),
+                "source_ids": list(recalled.get("source_ids") or []),
+                "context_documents": _redact_teacher_fields(list(recalled.get("context_documents") or [])),
+                "diagnostics": {"budget": applied_budget, "matched_chunk_count":
+                                (recalled.get("diagnostics") or {}).get("matched_chunk_count", 0)},
+            }
+        from local_app.rag import RagService
+        return {"fast_memory": fast, "fast_memory_text": RagService._fast_memory_block(fast) or None,
+                "recall": recall, "budget": {"requested": budget, "applied": applied_budget}}
+
+    @app.get("/learners/{learner_id}/previous-lesson")
+    def read_previous_lesson(learner_id: str, user: dict = Depends(teacher_for_learner)):
+        access(user, learner_id)
+        if not personal_memory_enabled():
+            raise HTTPException(status_code=503, detail="personal memory is disabled")
+        service = must_unified()
+        try:
+            return service.previous_lesson_context(learner_id, _account_id(user))
+        except Exception as exc:
+            unified_error(exc)
+
+    @app.get("/learners/{learner_id}/memory/recall")
+    def read_memory_recall(learner_id: str,
+                           q: str = Query(..., min_length=1, max_length=2000),
+                           budget: int | None = Query(default=None, ge=1),
+                           student_account_id: str | None = Query(default=None, min_length=1, max_length=180),
+                           user: dict = Depends(teacher_for_learner)):
+        access(user, learner_id)
+        if not personal_memory_enabled():
+            raise HTTPException(status_code=503, detail="personal memory is disabled")
+        text = q.strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="recall query cannot be blank")
+        service = must_unified()
+        applied_budget = recall_budget_bytes(budget)
+        try:
+            recalled = service.recall_preview(learner_id, _account_id(user), student_account_id,
+                                              text, budget_bytes=applied_budget)
+        except Exception as exc:
+            unified_error(exc)
+        return {
+            "learner_id": learner_id,
+            "student_account_id": recalled["student_account_id"],
+            "query": text,
+            "method": recalled.get("method", "conversation_retrieval"),
+            "budget": {"requested": budget, "applied": applied_budget},
+            "text": recalled.get("text", ""),
+            "source_ids": list(recalled.get("source_ids") or []),
+            "evidence_ids": list(recalled.get("evidence_ids") or []),
+            "sources": list(recalled.get("sources") or []),
+            "retrieved_source_ids": list(recalled.get("retrieved_source_ids") or []),
+            "eligible_source_ids": list(recalled.get("eligible_source_ids") or []),
+            "context_documents": list(recalled.get("context_documents") or []),
+            "diagnostics": dict(recalled.get("diagnostics") or {}),
+        }
 
     @app.get("/health")
     @app.get("/health/live")
@@ -1324,7 +1625,13 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
             models_status = app.state.runtime.check_models()
             if not models_status.get("ready", False):
                 raise RuntimeError("configured local models are unavailable")
-            return {"status": "ready", "database": "ok", "schema_version": schema, "index": index_status, "models": models_status}
+            # Clients sharing this GPU compare their own model with these.
+            configured = {"chat": _value(settings, "chat_model", default=None),
+                          "memory": _value(settings, "memory_model", default=None)
+                                    or _value(settings, "chat_model", default=None),
+                          "embedding": _value(settings, "embedding_model", default=None)}
+            return {"status": "ready", "database": "ok", "schema_version": schema, "index": index_status,
+                    "models": models_status, "configured_models": configured}
         except Exception as exc:
             logger.exception("Readiness check failed: %s", subsystem)
             raise HTTPException(status_code=503, detail={"status": "not_ready", "reason": "database, index, or local model readiness check failed"}) from exc
@@ -1386,11 +1693,11 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         }, "profile": account_profile(user), "features": {
             "autonomous_division": autonomous_division_allowed(user),
             "personal_graph": bool(_value(settings, "experimental_personal_graph_enabled", default=False)),
-            "personal_memory": bool(_value(settings, "personal_memory_enabled", default=False)),
+            "personal_memory": personal_memory_enabled(),
             "personal_memory_retrieval_mode": _value(settings, "personal_memory_retrieval_mode", default="hybrid"),
-            "session_summaries": bool(_value(settings, "personal_memory_enabled", default=False)),
+            "session_summaries": personal_memory_enabled(),
             "conversation_memory": conversation_memory_available(),
-            "conversation_memory_in_responses": bool(_value(settings, "personal_memory_enabled", default=True)),
+            "conversation_memory_in_responses": personal_memory_enabled(),
             "daily_checkin": daily_checkin_available(user),
         }}
 
@@ -1408,6 +1715,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     @app.get("/learners/{learner_id}/conversation-memory")
     def own_conversation_memory(learner_id: str, user: dict = Depends(require_user)):
         access(user, learner_id)
+        derived_memory_required()
         if not conversation_memory_available():
             raise HTTPException(status_code=503, detail="own conversation memory is unavailable")
         from local_app.hierarchical_memory import build_conversation_memory
@@ -1437,6 +1745,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     @app.get("/learners/{learner_id}/conversation-catalog")
     def own_conversation_catalog(learner_id: str, user: dict = Depends(require_user)):
         access(user, learner_id)
+        derived_memory_required()
         if not conversation_memory_available():
             raise HTTPException(status_code=503, detail="conversation catalog storage is unavailable")
         from local_app.dialogue_catalog import get_dialogue_catalog
@@ -1449,6 +1758,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     @app.post("/learners/{learner_id}/conversation-catalog/reclassify")
     def reclassify_own_conversation(learner_id: str, user: dict = Depends(require_user)):
         access(user, learner_id)
+        derived_memory_required()
         if not conversation_memory_available():
             raise HTTPException(status_code=503, detail="conversation catalog storage is unavailable")
         from local_app.config import require_local_url
@@ -1861,6 +2171,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         access(user, request.learner_id)
         next_step = None
         if request.next_step_id:
+            derived_memory_required()
             if not hasattr(store, "get_next_step"):
                 raise HTTPException(status_code=503, detail="memory storage is unavailable")
             next_step = store.get_next_step(request.next_step_id)
@@ -1946,7 +2257,8 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 if isinstance(exc, RevisionConflict):
                     raise HTTPException(status_code=409, detail="learner card changed after review; create a new proposal") from exc
                 raise
-            return {"applied": True, "proposal_id": request.proposal_id, "mode": proposal.get("metadata", {}).get("mode"), "result": result}
+            return {"applied": True, "proposal_id": request.proposal_id, "mode": proposal.get("metadata", {}).get("mode"), "result": result,
+                    **_proposal_archive_notice(proposal)}
         from pipeline.config import MASTERY_MODE, MASTERY_MODES
         from pipeline.card_updater import CardUpdateError, render_update, update_from_notes
         from pipeline.learner_context import LearnerContextError
@@ -1977,22 +2289,33 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 raise HTTPException(status_code=503, detail="local database or model service is unavailable") from exc
             raise
         proposal_id = None
+        # Judged by who the note was written for, not by whose card it changes.
+        group_note = len(set(request.learner_ids)) > 1
         if results:
             if not hasattr(store, "create_proposal"):
                 raise HTTPException(status_code=503, detail="lesson proposal storage is unavailable")
             snapshots = {row.learner_id: row.card for row in results}
             revisions = {row.learner_id: base_revisions[row.learner_id] for row in results}
+            metadata = {"mode": mode, "learner_ids": list(snapshots)}
+            if group_note:
+                # The stored proposal keeps no copy either: erasing a learner
+                # without a card change would not reach it.
+                metadata["group_note"] = True
+            else:
+                metadata["notes"] = request.notes
+                metadata["memory_sources"] = {learner_id: {"topic_id": ((snapshots[learner_id].get("rag_context") or {}).get("current_goal") or {}).get("topic_id") or "general", "text": request.notes,
+                    "observed_on": learner_local_day(store, learner_id).isoformat(),
+                    "group_note": False}
+                    for learner_id in snapshots}
             proposal = store.create_proposal(
                 proposal_id=secrets.token_urlsafe(18), actor_id=_account_id(user),
-                base_revisions=revisions, proposed_cards=snapshots,
-                metadata={"notes": request.notes, "mode": mode, "learner_ids": list(snapshots),
-                    "memory_sources": {learner_id: {"topic_id": ((snapshots[learner_id].get("rag_context") or {}).get("current_goal") or {}).get("topic_id") or "general", "text": request.notes,
-                        "observed_on": learner_local_day(store, learner_id).isoformat(),
-                        "group_note": len(snapshots) > 1}
-                        for learner_id in snapshots}},
-            )
+                base_revisions=revisions, proposed_cards=snapshots, metadata=metadata)
             proposal_id = proposal.get("proposal_id") or proposal.get("id")
-        return {"applied": False, "proposal_id": proposal_id, "mode": mode, "updates": [{"learner_id": row.learner_id, "changes": list(row.changes), "pending": list(row.pending), "warnings": list(row.warnings), "summary": render_update(row, applied=False), "memory_records": [{"kind": "teacher_source", "text": request.notes, "support_level": "unknown", "review_required": True, "group_note": len(results) > 1}]} for row in results]}
+        memory_records = [] if group_note else [{"kind": "teacher_source", "text": request.notes, "support_level": "unknown", "review_required": True, "group_note": False}]
+        response = {"applied": False, "proposal_id": proposal_id, "mode": mode, "updates": [{"learner_id": row.learner_id, "changes": list(row.changes), "pending": list(row.pending), "warnings": list(row.warnings), "summary": render_update(row, applied=False), "memory_records": memory_records} for row in results]}
+        if group_note:
+            response["personal_archive"] = dict(GROUP_NOTE_ARCHIVE)
+        return response
 
     @app.post("/lessons/proposals/{proposal_id}/confirm")
     def confirm_lesson(proposal_id: str, user: dict = Depends(teacher)):
@@ -2005,7 +2328,8 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
             for learner_id in proposal.get("metadata", {}).get("learner_ids", []):
                 access(user, learner_id)
             result = store.confirm_proposal(proposal_id, actor_id=_account_id(user))
-            return {"proposal_id": proposal_id, "confirmed": True, "result": result}
+            return {"proposal_id": proposal_id, "confirmed": True, "result": result,
+                    **_proposal_archive_notice(proposal)}
         except HTTPException:
             raise
         except PermissionError as exc:
@@ -2073,7 +2397,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
     @app.post("/v1/chat/completions")
     def openai_chat_completions(payload: dict[str, Any], user: dict = Depends(require_user)):
         meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-        memory_enabled = bool(_value(settings, "personal_memory_enabled", default=True))
+        memory_enabled = personal_memory_enabled()
         personal_graph_requested = meta.get("memory_method") == "personal_graph"
         personal_memory_requested = meta.get("memory_method") == "personal_memory"
         personal_source_requested = personal_graph_requested or personal_memory_requested
@@ -2088,6 +2412,11 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
         access(user, target)
         if store.get_card(target) is None:
             raise HTTPException(status_code=404, detail="learner not found")
+        from local_app.memory_epoch import MemoryErasedDuringProcessing, capture_epoch, memory_publication
+        try:
+            chat_epoch = capture_epoch(store, target)
+        except MemoryErasedDuringProcessing as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         messages = payload.get("messages")
         explicit = 'learning_action' in payload
         if personal_source_requested and explicit:
@@ -2322,10 +2651,14 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 # from the request body.
                 if not learning_session_id:
                     raise HTTPException(status_code=409, detail="guided lesson requires a learning session")
-                guided_lesson = _guided_lesson_context(target, _account_id(user), str(learning_session_id))
+                guided_lesson = _guided_lesson_context(target, user, str(learning_session_id))
             card = store.get_card(target)
             safe_profile = card.get("rag_context", {}) if memory_enabled and isinstance(card, dict) else {}
-            if guided_lesson is None and memory_enabled and hasattr(store, "catalog"):
+            if guided_lesson is None and memory_enabled and _role(user) == "student":
+                student_profile = _safe_student_card(card)
+                safe_profile = {"name": student_profile.get("pseudonym"), "grade": student_profile.get("grade"),
+                                "language": student_profile.get("language")}
+            elif guided_lesson is None and memory_enabled and hasattr(store, "catalog"):
                 from pipeline.learner_context import LearnerContextError, load_learner_context
                 try:
                     safe_profile = load_learner_context(target, store=store).prompt_text
@@ -2395,9 +2728,8 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 # authoritative, so an enrichment failure degrades with a
                 # visible warning instead of failing the whole chat.
                 try:
-                    fast_memory_context = unified_service_now.fast_memory(
-                        target, _account_id(user),
-                        session_id=str(learning_session_id) if learning_session_id else None)
+                    fast_memory_context = _fast_memory_for_user(
+                        unified_service_now, target, user, str(learning_session_id) if learning_session_id else None)
                 except HTTPException:
                     raise
                 except Exception as exc:
@@ -2437,22 +2769,12 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                     conversation_context = build_conversation_memory(store, target, _account_id(user),
                         exclude_source_id=reserved_source_id, context_budget_bytes=6000)
 
-                    def retrieve_own_conversation(query: str) -> dict:
+                    def retrieve_own_conversation(query: str, *, budget_bytes: int | None = None) -> dict:
                         # The unified recall keeps the same conversation_retrieval
                         # response contract. Without the facade, or when it is
                         # unavailable, the shipped store-backed retrieval is the
                         # bounded same-scope fallback (never a scope widening).
-                        def own_recall_budget() -> int:
-                            # Recall answers quote own conversations as the
-                            # request's only evidence, so the selection budget is
-                            # the platform's existing personal-memory budget for
-                            # the configured context, not the small probe default.
-                            from local_app.personal_memory_contract import personal_memory_budgets
-                            try:
-                                return personal_memory_budgets(
-                                    getattr(app.state.runtime, "context_tokens", 8192))[1]
-                            except ValueError:
-                                return 4000
+                        recall_limit = recall_budget_bytes(budget_bytes)
                         service = unified_service()
                         if service is not None and callable(getattr(service, "recall", None)):
                             try:
@@ -2465,7 +2787,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                                 # the request's own wording must not surface as
                                 # historical evidence for its own implied event.
                                 return service.recall(target, _account_id(user), query,
-                                                      budget_bytes=own_recall_budget(),
+                                                      budget_bytes=recall_limit,
                                                       exclude_source_id=reserved_source_id)
                             except HTTPException:
                                 raise
@@ -2474,7 +2796,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                                                "own-conversation retrieval", type(exc).__name__)
                         return retrieve_conversation_context(store, app.state.runtime, target,
                             _account_id(user), query, exclude_source_id=reserved_source_id,
-                            budget_bytes=own_recall_budget())
+                            budget_bytes=recall_limit)
 
                     answer_kwargs.update(conversation_context=conversation_context,
                                          conversation_retriever=retrieve_own_conversation)
@@ -2484,6 +2806,7 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                 answer_kwargs["trace"] = trace
             from local_app.chat_response_journal import journal_request, captured_call
             with journal_request(private_chat_journal(), actor_id=_account_id(user), learner_id=target,
+                    publish=lambda: memory_publication(store, target, chat_epoch),
                     job_id=str(chat_job["job_id"]) if chat_job else None,
                     learning_session_id=str(learning_session_id) if learning_session_id else None,
                     client_message_id=client_message_id if learning_session_id else None):
@@ -2496,7 +2819,9 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                         response = app.state.rag_service.answer(clean_messages, **answer_kwargs)
                     else:
                         guided_kwargs = dict(guided_lesson)
-                        guided_kwargs["profile"] = _safe_student_card(card)
+                        guided_kwargs["profile"] = _safe_student_card(card) if memory_enabled else {}
+                        if guided_kwargs.get("fast_memory") is not None:
+                            guided_kwargs["profile"].pop("interests", None)
                         guided_kwargs["fast_memory_text"] = _bounded_fast_memory_text(
                             guided_kwargs.pop("fast_memory", None))
                         pending_task = guided_kwargs.pop("pending_task", None)
@@ -2600,6 +2925,10 @@ def create_app(settings=None, store=None, runtime=None, rag_service=None, chat_r
                         except Exception as exc:
                             logger.warning("Guided lesson stage update failed (%s); the reply stays durable",
                                            type(exc).__name__)
+        except MemoryErasedDuringProcessing as exc:
+            if trace is not None:
+                trace.complete(output_status="error", technical_error=str(exc))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except HTTPException as exc:
             if trace is not None:
                 trace.complete(output_status="error",

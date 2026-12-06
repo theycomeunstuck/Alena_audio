@@ -1,7 +1,8 @@
 """Durable private chat outcomes, independent of PostgreSQL and never replayed."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
@@ -14,7 +15,7 @@ import sqlite3
 from time import monotonic
 from uuid import uuid4
 
-from local_app.memory_response_journal import ResponseJournalError, database_fingerprint
+from local_app.memory_response_journal import ResponseJournalError, database_fingerprint, journal_erasure
 
 
 APPLICATION_ID = 0x54434352
@@ -148,6 +149,27 @@ class ChatResponseJournal:
                        for name, (kind, sql) in expected.items())):
             raise ResponseJournalError("Chat response journal has an unsupported identity or schema")
 
+    def purge_learner(self, learner_id: str, *, through=None) -> dict[str, int]:
+        deleted = dict.fromkeys(("requests", "calls", "outcomes"), 0)
+        if not self.path.exists():
+            return deleted
+        if not self.database_identity:
+            raise ResponseJournalError("Chat response journal database identity is required for erasure")
+        values = (self.database_identity, learner_id)
+        predicate = "database_identity=? AND learner_id=?"
+        if through is not None:
+            predicate += " AND requested_at<=?"
+            values += (through.astimezone(timezone.utc).isoformat(timespec="microseconds"),)
+        with self._connect(write=True) as connection, journal_erasure(connection, deleted):
+            requests = f"SELECT request_id FROM requests WHERE {predicate}"
+            deleted["outcomes"] = connection.execute(f"""DELETE FROM outcomes WHERE call_id IN
+                (SELECT call_id FROM calls WHERE request_id IN ({requests}))""", values).rowcount
+            deleted["calls"] = connection.execute(
+                f"DELETE FROM calls WHERE request_id IN ({requests})", values).rowcount
+            deleted["requests"] = connection.execute(
+                f"DELETE FROM requests WHERE {predicate}", values).rowcount
+        return deleted
+
     def begin_request(self, *, actor_id: str, learner_id: str, job_id: str | None = None,
                       learning_session_id: str | None = None,
                       client_message_id: str | None = None) -> str:
@@ -264,6 +286,7 @@ class CaptureContext:
     journal: ChatResponseJournal
     request_id: str
     failure: ResponseJournalError | None = None
+    publish: Callable[[], AbstractContextManager] = nullcontext
 
     def check(self) -> None:
         if self.failure is not None:
@@ -282,17 +305,19 @@ def current_capture_context() -> CaptureContext | None:
 
 
 @contextmanager
-def journal_request(journal: ChatResponseJournal, **metadata):
+def journal_request(journal: ChatResponseJournal, *, publish=None, **metadata):
     previous = current_capture_context()
     if previous is not None:
         previous.check()
+    publish = publish or (previous.publish if previous is not None else nullcontext)
     try:
-        request_id = journal.begin_request(**metadata)
+        with publish():
+            request_id = journal.begin_request(**metadata)
     except ResponseJournalError as error:
         if previous is not None:
             previous.failed(error)
         raise
-    context = CaptureContext(journal, request_id)
+    context = CaptureContext(journal, request_id, publish=publish)
     token = _context.set(context)
     try:
         yield context
@@ -318,8 +343,9 @@ class CapturedCall:
         if self.completed:
             return
         try:
+            # The outcome depends on its existing call and can be recorded offline.
             self.context.journal.record(self.call_id, outcome=outcome, raw_response=raw_response,
-                                       error_type=error_type, elapsed_seconds=max(0.0, monotonic() - self.started))
+                error_type=error_type, elapsed_seconds=max(0.0, monotonic() - self.started))
         except ResponseJournalError as error:
             self.context.failed(error)
             raise
@@ -356,7 +382,8 @@ def captured_call(purpose: str, backend: str):
         return
     context.check()
     try:
-        call_id = context.journal.prepare(request_id=context.request_id, purpose=purpose, backend=backend)
+        with context.publish():
+            call_id = context.journal.prepare(request_id=context.request_id, purpose=purpose, backend=backend)
     except ResponseJournalError as error:
         context.failed(error)
         raise

@@ -70,8 +70,10 @@ class SourceModel:
     def __init__(self, runtime):
         settings = runtime.settings
         personal_memory_budgets(runtime.context_tokens)
-        if settings.chat_model != "gemma4:12b" or settings.embedding_model.split(":")[0] != "bge-m3":
-            raise ValueError("Personal memory requires local Gemma and BGE-M3")
+        # Any chat model works; the vector cache is built for 1024-dimensional BGE-M3.
+        if settings.embedding_model.split(":")[0] != "bge-m3":
+            raise ValueError("Personal memory requires local BGE-M3 embeddings: "
+                             "set LOCAL_EMBEDDING_MODEL=bge-m3 in .local.env")
         self.runtime = runtime
         self.context, self.model = runtime.context_tokens, settings.chat_model
         self.base_url = require_local_url(settings.ollama_url)
@@ -313,7 +315,7 @@ class PersonalMemoryProvider:
     def _application_model(self):
         return SourceModel(self.runtime)
 
-    def _source_embedder(self, model, learner_id):
+    def _source_embedder(self, model, learner_id, memory_epoch=None):
         model.check_model_identities()
         if not getattr(self.store, "dsn", None):
             return model.embed_many
@@ -324,6 +326,8 @@ class PersonalMemoryProvider:
                                                "local_app/personal_graph_memory.py",
                                                "local_app/personal_graph_retrieval.py"))})
         cache = SourceEmbeddingCache(self.store.dsn, learner_id, identity)
+        if memory_epoch is not None:
+            cache.memory_epoch = memory_epoch
 
         def cached_sources(texts):
             model.check_model_identities()
@@ -340,9 +344,11 @@ class PersonalMemoryProvider:
         graph is disabled, unreachable or not ready, so retrieval stays
         deterministic plain hybrid in that case.
         """
-        if getattr(self.runtime.settings, "personal_memory_retrieval_mode", "hybrid") != "hybrid":
+        settings = getattr(self.runtime, "settings", None)
+        if getattr(settings, "personal_memory_retrieval_mode", "hybrid") != "hybrid":
             return {"source_ids": None, "run_id": None, "reason": "mode_not_hybrid"}
-        if not getattr(self.runtime.settings, "memory_graph_channel", False):
+        if (not getattr(settings, "memory_graph_channel", False)
+                or getattr(settings, "experimental_personal_graph_enabled", None) is False):
             return {"source_ids": None, "run_id": None, "reason": "channel_disabled"}
         try:
             lessons, _ = source_lessons(snapshot, learner_id)
@@ -369,7 +375,8 @@ class PersonalMemoryProvider:
         graph_channel = self._graph_channel(snapshot, learner_id, question, allowed, model) if mode == "hybrid" else None
         channel_used = bool(graph_channel and graph_channel.get("source_ids"))
         retrieval_mode = "graph_hybrid" if channel_used else mode
-        cached = self._source_embedder(model, learner_id) if retrieval_mode in {"vector", "hybrid", "graph_hybrid"} else None
+        cached = (self._source_embedder(model, learner_id, snapshot.get("memory_erase_epoch"))
+                  if retrieval_mode in {"vector", "hybrid", "graph_hybrid"} else None)
         ranked = rank_source_candidates(question, lessons, allowed, mode=retrieval_mode,
             embed_many=model.embed_many, source_embed_many=cached,
             graph_hit_source_ids=graph_channel.get("source_ids") if channel_used else None,

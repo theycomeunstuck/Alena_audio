@@ -180,14 +180,16 @@ def recall_quote_guard(question: str, sources: Sequence[Mapping[str, Any]], answ
     candidate_ids = [str(source["source_id"]) for source in candidates if source.get("source_id") is not None]
     check: dict[str, Any] = {"status": "unavailable", "selected_source_id": None,
                              "candidate_source_ids": candidate_ids, "match": None, "author": author}
+    match = answer_quote_match(question, answer, leaders)
     if selection == "unique":
         source = leaders[0]
         source_id = source.get("source_id")
         check["selected_source_id"] = str(source_id) if source_id is not None else None
-        if source.get("superseded_by") or source.get("corrects_source_id"):
+        if (source.get("superseded_by") or source.get("corrects_source_id")) and not (
+                source.get("correction") and match):
+            # Keep the model's answer when inserting the old words would hide the correction.
             check["status"] = "skipped_correction"
             return check
-    match = answer_quote_match(question, answer, leaders)
     if match is not None:
         check["status"] = "model_verbatim"
         check["match"] = match

@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 from psycopg2 import Error as DatabaseError
 
 from .config import require_local_url
+from .memory_epoch import MemoryErasedDuringProcessing, cancelled_by_erase, capture_epoch, memory_publication
 from .personal_graph_retrieval import SourceEmbeddingCache, _validated_vector
 from .timezones import DEFAULT_LEARNING_TIMEZONE, utc_datetime, validate_timezone
 
@@ -70,6 +71,10 @@ _NOTICE = (
     "дословную формулировку, приведи её из той цитаты, где сама формулировка вопроса записана, "
     "а не из похожей задачи с другими числами. "
     "Если цитаты не отвечают на вопрос, сообщи о недостатке данных.")
+_CORRECTION_NOTICE = (
+    " Для ответа о событии утверждённое исправление преподавателя (correction) заменяет утверждение "
+    "в цитате с corrected=true. Реплики context_only остаются контекстом, даже когда повторяют прежний ответ."
+)
 
 
 class ConversationRetrievalUnavailable(RuntimeError):
@@ -88,13 +93,17 @@ def _iso(value):
     return value.isoformat() if isinstance(value, (date, datetime)) else value
 
 
-def read_own_messages(store, learner_id, actor_id, *, exclude_source_id=None):
+def read_own_messages(store, learner_id, actor_id, *, exclude_source_id=None, include_corrections=False,
+                      learning_session_id=None):
     """Read every eligible own message, preserving failed user deliveries."""
-    reader = getattr(store, "get_own_conversation_messages", None)
+    reader = getattr(store, "get_own_conversation_recall_messages", None) if include_corrections else None
+    if reader is None:
+        reader = getattr(store, "get_own_conversation_messages", None)
     if not callable(reader):
         raise ConversationRetrievalUnavailable("Complete own conversation history is unavailable")
+    scope = {"learning_session_id": learning_session_id} if learning_session_id is not None else {}
     rows = reader(learner_id, actor_id, limit=None, active_day_limit=None,
-                  exclude_source_id=exclude_source_id)
+                  exclude_source_id=exclude_source_id, **scope)
     if not isinstance(rows, list):
         raise ValueError("Own conversation reader must return a list")
     result, seen = [], set()
@@ -212,10 +221,12 @@ def chunk_conversation_messages(messages, learner_id, actor_id, *, chunk_size=CH
 class ConversationEmbedder:
     """Validate local BGE identity around source cache hits and embedding calls."""
 
-    def __init__(self, store, runtime, learner_id, actor_id, *, document_recipe="raw-role-tagged-transcript-v1"):
+    def __init__(self, store, runtime, learner_id, actor_id, *, document_recipe="raw-role-tagged-transcript-v1",
+                 memory_epoch=None):
         settings = runtime.settings
         if str(settings.embedding_model).split(":")[0] != "bge-m3":
-            raise ValueError("Conversation retrieval requires local BGE-M3")
+            raise ValueError("Conversation retrieval requires local BGE-M3: "
+                             "set LOCAL_EMBEDDING_MODEL=bge-m3 in .local.env")
         require_local_url(settings.ollama_url)
         self.runtime = runtime
         identity_reader = getattr(runtime, "embedding_model_identity", None)
@@ -235,6 +246,8 @@ class ConversationEmbedder:
         self.scope = (learner_id, str(actor_id), self.cache_identity)
         self.cache = (SourceEmbeddingCache(store.dsn, learner_id, self.cache_identity)
                       if getattr(store, "dsn", None) else None)
+        if self.cache is not None:
+            self.cache.memory_epoch = memory_epoch
 
     def check(self):
         if self.runtime.embedding_model_identity() != self.identity:
@@ -442,65 +455,63 @@ def _quote(message, start=0, end=None):
     end = len(message["text"]) if end is None else end
     keys = ("created_at", "activity_day", "activity_timezone", "event_timezone", "delivery_status",
             "pair_source_id", "paired_source_id", "learning_session_id", "topic_id", "author_role", "actor_role",
-            "original_source_role")
-    return {"source_id": message["source_id"], "role": message["role"],
+            "original_source_role", "superseded_by", "corrects_source_id")
+    quote = {"source_id": message["source_id"], "role": message["role"],
             "usage": "self_report" if message["role"] == "user" else "context_only",
             "text": message["text"][start:end], "start": start, "end": end,
             "excerpt_mode": "whole" if start == 0 and end == len(message["text"]) else "literal_span",
             **{key: _iso(message.get(key)) for key in keys if message.get(key) is not None}}
+    if message.get("superseded_by") and message.get("correction_text"):
+        quote["corrected"] = True
+        quote["correction"] = {"author_role": "teacher", "text": message["correction_text"]}
+    return quote
 
 
 def _select_quotes(hits, messages, budget_bytes, *, correction_refs=None):
-    by_id = {message["source_id"]: message for message in messages}
+    refs = correction_refs or {}
+    by_id = {message["source_id"]: ({**message, "corrects_source_id": refs[message["source_id"]]}
+                                   if message["source_id"] in refs else message)
+             for message in messages}
     source_order = {message["source_id"]: index for index, message in enumerate(messages)}
     selected = OrderedDict()
     selection_diagnostics = {"pair_incomplete_source_ids": [], "correction_incomplete_source_ids": []}
-
-    def correction_counterparts(source_id):
-        """Counterpart ids of a correction link: the original a delivered
-        quote corrects, and the correction that supersedes a delivered quote.
-
-        A correction quoted without its original (or an original quoted after
-        it was corrected) reads as two conflicting facts. Both directions
-        travel together while the budget allows, so the exchange keeps its
-        question, answer and correction complete; the link itself still
-        travels on the quote when the budget cannot fit the counterpart.
-        """
-        refs = correction_refs or {}
-        counterparts = []
-        corrected = refs.get(source_id)
-        if corrected and corrected in by_id and corrected != source_id:
-            counterparts.append(corrected)
-        superseded = (by_id.get(source_id) or {}).get("superseded_by")
-        if superseded and superseded in by_id and superseded != source_id:
-            counterparts.append(superseded)
-        return counterparts
+    attempted_corrections = {}
 
     def complete_corrections(quotes):
         for quote in quotes:
-            for counterpart_id in correction_counterparts(quote["source_id"]):
-                if counterpart_id not in selected:
-                    accept([_quote(by_id[counterpart_id])])
+            target_id = quote.get("corrects_source_id")
+            if target_id in by_id and target_id not in selected:
+                accept([_quote(by_id[target_id])])
 
     def pack(quotes):
         # The evidence block preserves the caller's order: the final selection
         # is relevance-first (the search's best chunk leads the prompt), and
         # the notice states that order. Budget trials reuse the same layout.
-        fields = ("role", "author_role", "usage", "text", "activity_day", "delivery_status", "excerpt_mode", "start", "end")
+        fields = ("role", "author_role", "usage", "text", "activity_day", "delivery_status",
+                  "excerpt_mode", "start", "end", "corrected", "correction")
         visible = [{"quote": f"Q{index + 1}", **{key: quote[key] for key in fields if key in quote}}
                    for index, quote in enumerate(quotes)]
         # JSON does not escape angle brackets. Quoted child text must not be able to close the prompt
         # wrapper tag, so they are written as < and > (still lossless for any JSON reader).
-        return _json({"notice": _NOTICE, "messages": visible}).replace("<", "\\u003c").replace(">", "\\u003e")
+        notice = _NOTICE + _CORRECTION_NOTICE if any(quote.get("corrected") for quote in quotes) else _NOTICE
+        return _json({"notice": notice, "messages": visible}).replace("<", "\\u003c").replace(">", "\\u003e")
 
     def accept(quotes):
         trial = OrderedDict(selected)
         for quote in quotes:
             source_id = quote["source_id"]
+            if quote.get("superseded_by"):
+                attempted_corrections[source_id] = None
             previous = trial.get(source_id)
             if previous:
                 quote = _quote(by_id[source_id], min(previous["start"], quote["start"]), max(previous["end"], quote["end"]))
             trial[source_id] = quote
+        for quote in quotes:
+            if quote.get("superseded_by") and not quote.get("correction"):
+                return False
+            paired = by_id.get(quote.get("pair_source_id") or quote.get("paired_source_id"), {})
+            if quote["role"] == "assistant" and paired.get("superseded_by") and paired["source_id"] not in trial:
+                return False
         if len(pack(list(trial.values())).encode("utf-8")) <= budget_bytes:
             selected.clear()
             selected.update(trial)
@@ -570,11 +581,10 @@ def _select_quotes(hits, messages, budget_bytes, *, correction_refs=None):
                 selected_hits.append(hit)
     # Pair completeness under budget pressure: a user reply that reached the
     # evidence without the paired assistant explanation its own chunk carried
-    # is reported, never lost silently. Correction links are reported the same
-    # way: a delivered quote whose correction (or corrected original) did not
-    # fit the budget stays visible in the diagnostics.
+    # is reported. Corrected quotes are admitted with their correction as a unit.
     delivered_ids = set(selected)
-    refs = correction_refs or {}
+    selection_diagnostics["correction_incomplete_source_ids"] = [
+        source_id for source_id in attempted_corrections if source_id not in delivered_ids]
     for hit in hits:
         ids = list(hit.get("source_ids") or [])
         for source_id in ids:
@@ -590,10 +600,6 @@ def _select_quotes(hits, messages, budget_bytes, *, correction_refs=None):
                 continue
             corrected = refs.get(source_id)
             if (corrected and corrected in by_id and corrected not in delivered_ids
-                    and source_id not in selection_diagnostics["correction_incomplete_source_ids"]):
-                selection_diagnostics["correction_incomplete_source_ids"].append(source_id)
-            superseded = (message or {}).get("superseded_by")
-            if (superseded and superseded in by_id and superseded not in delivered_ids
                     and source_id not in selection_diagnostics["correction_incomplete_source_ids"]):
                 selection_diagnostics["correction_incomplete_source_ids"].append(source_id)
     # Prompt grounding: the packed evidence leads with the material the search
@@ -628,7 +634,26 @@ def retrieve_conversation_context(store, runtime, learner_id, actor_id, question
         raise ValueError("Unknown retrieval fusion recipe")
     if absence_rule not in (None, ABSENCE_PROVISIONAL):
         raise ValueError("Unknown absence rule")
-    messages = read_own_messages(store, learner_id, actor_id, exclude_source_id=exclude_source_id)
+    try:
+        epoch = capture_epoch(store, learner_id)
+        try:
+            result = _retrieve_conversation_context(store, runtime, learner_id, actor_id, question,
+                exclude_source_id, budget_bytes, time_filter, fusion, absence_rule, epoch)
+        except KeyError:
+            with memory_publication(store, learner_id, epoch):
+                raise
+        with memory_publication(store, learner_id, epoch):
+            return result
+    except MemoryErasedDuringProcessing:
+        return {**cancelled_by_erase(), "method": "conversation_retrieval", "text": "", "system_text": "",
+                "sources": [], "source_ids": [], "evidence_ids": [], "hits": [], "catalog": {},
+                "diagnostics": {"reason": "erased_during_processing"}}
+
+
+def _retrieve_conversation_context(store, runtime, learner_id, actor_id, question, exclude_source_id,
+                                   budget_bytes, time_filter, fusion, absence_rule, epoch):
+    messages = read_own_messages(store, learner_id, actor_id, exclude_source_id=exclude_source_id,
+                                 include_corrections=True)
     temporal = _time_filter(question, store, actor_id, time_filter, learner_id=learner_id)
     filtered = [message for message in messages if (
         not (temporal.get("from") or temporal.get("through")) or message.get("activity_day") is not None
@@ -656,7 +681,7 @@ def retrieve_conversation_context(store, runtime, learner_id, actor_id, question
         return result
     embedder = degraded = None
     try:
-        embedder = ConversationEmbedder(store, runtime, learner_id, actor_id)
+        embedder = ConversationEmbedder(store, runtime, learner_id, actor_id, memory_epoch=epoch)
         vectors = embedder.source_vectors([chunk["text"] for chunk in chunks])
         query = unit_vector(embedder.embed_many([question])[0])
     except PermissionError:
@@ -728,13 +753,9 @@ def retrieve_conversation_context(store, runtime, learner_id, actor_id, question
             result["diagnostics"]["correction_refs_status"] = "unavailable"
     else:
         result["diagnostics"]["correction_refs_status"] = "not_supported"
-    superseded_by = {message["source_id"]: message["superseded_by"]
-                     for message in filtered if message.get("superseded_by")}
     for quote in quotes:
         if quote["source_id"] in correction_refs:
             quote["corrects_source_id"] = correction_refs[quote["source_id"]]
-        if quote["source_id"] in superseded_by:
-            quote["superseded_by"] = superseded_by[quote["source_id"]]
     # Classification is an explicit rebuild operation. Retrieval keeps working
     # while a new global recipe leaves this scope pending or storage is absent.
     if callable(getattr(store, "_connect", None)):
@@ -751,6 +772,7 @@ def retrieve_conversation_context(store, runtime, learner_id, actor_id, question
     result["diagnostics"].update(selected_hit_count=len(selected_hits), matched_chunk_count=len(hits),
                                  context_bytes=len(text.encode("utf-8")),
                                  pair_incomplete_source_ids=selection_diagnostics["pair_incomplete_source_ids"],
+                                 correction_incomplete_source_ids=selection_diagnostics["correction_incomplete_source_ids"],
                                  embedding_model_identity=embedder.identity if embedder else None)
     if embedder is not None:
         embedder.check()

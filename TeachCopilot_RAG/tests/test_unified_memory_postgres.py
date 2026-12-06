@@ -8,8 +8,12 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
+from local_app.api import create_app
 from local_app.auth import hash_password
+from local_app.conversation_retrieval import ConversationEmbedder
+from local_app.memory_service import MemoryWorker
 from local_app.memory_store import MemoryIdempotencyConflict
 from local_app.store import Store
 from local_app.unified_memory import (
@@ -151,18 +155,28 @@ class RecordingModelCall:
         if purpose == EXTRACT_PROMPT:
             if self.fail_extract:
                 raise RuntimeError("recording extraction failure")
-            source_ids = json.loads(messages[-1]["content"])["source_ids"]
+            payload = json.loads(messages[-1]["content"])
+            source_ids = payload["source_ids"]
+            transcript = payload.get("transcript_chunk_untrusted") or ""
+            evidence = ("У меня есть хомяк" if "У меня есть хомяк" in transcript
+                        else "хомяк – мой питомец" if "хомяк – мой питомец" in transcript
+                        else "хомяк")
+            student_sources = {item["text"]: item["source_id"] for item in payload["chunk_sources_untrusted"]
+                               if item["author_role"] == "student"}
+            support = "Всё ещё путаю числитель и знаменатель."
+            candidates = [{
+                "category": "error_pattern",
+                "proposed_value": {"error_tag": "путает числитель и знаменатель",
+                                   "topic_id": TOPIC, "note": "при сравнении дробей"},
+                "source_id": source_ids[0], "evidence_text": "путаю числитель и знаменатель",
+                "supporting_evidence": {"source_id": student_sources[support], "evidence_text": support},
+            }] if support in student_sources else []
             return json.dumps({"changes": [{
                 "category": "interest", "operation": "add", "value": "хомяки",
                 "scope": "durable", "explicit_durable": True,
                 "source_id": source_ids[0],
-                "evidence_text": "хомяк"}],
-                "candidates": [{
-                    "category": "error_pattern",
-                    "proposed_value": {"error_tag": "путает числитель и знаменатель",
-                                       "topic_id": TOPIC, "note": "при сравнении дробей"},
-                    "source_id": source_ids[-1],
-                    "evidence_text": "числитель"}]}, ensure_ascii=False)
+                "evidence_text": evidence}],
+                "candidates": candidates}, ensure_ascii=False)
         raise AssertionError(f"unexpected purpose {purpose}")
 
 
@@ -248,6 +262,35 @@ def test_lesson_save_get_confirm_and_redaction_roundtrip(unified_store, accounts
                            audience="teacher")
     with pytest.raises(UnifiedMemoryValidationError):
         service.get_lesson(LEARNER, teacher["id"], saved["lesson_id"], audience="admin")
+
+
+def test_student_fast_memory_uses_own_session_while_recall_finds_fraction_plan(unified_store, accounts):
+    service = build_service(unified_store, accounts)
+    teacher, student = accounts.teacher["id"], accounts.student["id"]
+    lesson = service.save_lesson(
+        LEARNER, teacher, topic_id=TOPIC, minutes=30, request_id="fraction-plan",
+        lesson_text="# Дроби\n## Практика\n1. Сравни дроби.\n# Ответы\n## Практика\n1. Скрытый ключ",
+        answers_text="", validation=VALIDATION, memory_revision=None,
+    )
+    lesson_id = lesson["lesson_id"]
+    service.confirm_lesson(LEARNER, teacher, lesson_id, expected_revision=1, request_id="confirm-plan")
+    teacher_session = new_session(unified_store, accounts, actor=teacher)
+    service.attach_lesson(LEARNER, teacher, teacher_session, lesson_id, request_id="attach-teacher")
+    assert service.fast_memory(LEARNER, student)["session"] is None
+    with pytest.raises(PermissionError):
+        service.fast_memory(LEARNER, student, session_id=teacher_session)
+    own_session = new_session(unified_store, accounts)
+    service.attach_lesson(LEARNER, teacher, own_session, lesson_id, request_id="attach-student")
+    service.update_lesson_state(LEARNER, teacher, teacher_session, expected_revision=1,
+                                request_id="update-teacher", state={"stage": "practice"})
+    assert service.fast_memory(LEARNER, student)["session"]["session_id"] == own_session
+    assert service.fast_memory(LEARNER, teacher)["session"]["session_id"] == teacher_session
+    result = service.recall(LEARNER, student, "Помнишь наш прошлый урок про дроби?")
+    assert [doc["lesson_id"] for doc in result["context_documents"]] == [lesson_id]
+    assert "Сравни дроби" in result["context_documents"][0]["text"]
+    assert "Скрытый ключ" not in result["context_documents"][0]["text"]
+    tasks = service.lesson_tasks(LEARNER, student, lesson_id, audience="student")
+    assert [item["prompt_text"] for item in tasks["items"]] == ["Сравни дроби."]
 
 
 def test_attach_lesson_state_update_and_cas_conflicts(unified_store, accounts):
@@ -382,9 +425,12 @@ def test_fast_memory_projection_is_cheap_opaque_and_merge_aware(unified_store, a
 # ---------------------------------------------------------- session processing
 def seeded_completed_session(store, accounts, *, extra_turns=0):
     session_id = new_session(store, accounts)
-    exchange(store, accounts, session_id, "msg-1", "У меня есть хомяк, я люблю про него задачи.",
+    exchange(store, accounts, session_id, "msg-1",
+             "У меня есть хомяк, я люблю про него задачи, но путаю числитель и знаменатель.",
              "Отлично! Сравним 1/2 и 1/3 – какой числитель больше?")
     exchange(store, accounts, session_id, "msg-2", "хз", "Давай разберём: числитель – сверху.")
+    exchange(store, accounts, session_id, "msg-3", "Всё ещё путаю числитель и знаменатель.",
+             "Числитель показывает, сколько долей взяли.")
     for index in range(extra_turns):
         exchange(store, accounts, session_id, f"extra-{index}",
                  f"Сообщение номер {index} про дроби и хомяка: длинное сообщение для проверки "
@@ -397,6 +443,146 @@ def seeded_completed_session(store, accounts, *, extra_turns=0):
     return session_id
 
 
+def _process_archive_session(store, accounts, runtime):
+    session_id = seeded_completed_session(store, accounts)
+    store.enqueue_memory_job(LEARNER, TOPIC, "session_process",
+        {"learning_session_id": session_id, "client_request_id": "prewarm"},
+        actor_id=accounts.teacher["id"], method="personal_memory")
+    service = build_service(store, accounts, runtime=runtime, model_call=RecordingModelCall())
+    finished = MemoryWorker(store, runtime, unified_memory_factory=lambda *args, **kwargs: service).run_once()
+    assert finished["status"] == "completed", finished["error"]
+    return session_id, service, finished["result"]
+
+
+def test_worker_prewarms_owner_chunks_and_message_cache(unified_store, accounts):
+    runtime = FakeRuntime()
+    session_id, service, result = _process_archive_session(unified_store, accounts, runtime)
+    assert result["recall_prewarm"] == {"status": "ready", "chunks": 1, "messages": 6}
+    with unified_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT actor_id,embedding IS NOT NULL AS embedded
+            FROM teachcopilot.unified_conversation_chunks WHERE learner_id=%s AND session_id=%s""",
+            (LEARNER, session_id))
+        assert cur.fetchall() == [{"actor_id": accounts.student["id"], "embedded": True}]
+    runtime.embedded.clear()
+    recall = service.recall(LEARNER, accounts.student["id"], "хомяк")
+    assert recall["sources"] and recall["diagnostics"]["span_rerank"]["applied"]
+    assert runtime.embedded == [["хомяк"]]
+
+
+def test_erase_removes_prewarmed_owner_embeddings(unified_store, accounts):
+    erase = getattr(unified_store, "erase_learner_memory", None)
+    if erase is None:
+        pytest.skip("learner memory erase is not available on this branch")
+    runtime = FakeRuntime()
+    session_id, _, result = _process_archive_session(unified_store, accounts, runtime)
+    assert result["recall_prewarm"]["status"] == "ready"
+    span_embedder = ConversationEmbedder(unified_store, runtime, LEARNER, accounts.student["id"],
+                                         document_recipe="own-message-span-v1")
+
+    def counts():
+        with unified_store._connect() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT
+                (SELECT count(*) FROM teachcopilot.unified_conversation_chunks
+                 WHERE learner_id=%s AND session_id=%s AND embedding IS NOT NULL) AS chunks,
+                (SELECT count(*) FROM teachcopilot.personal_graph_source_embedding_cache
+                 WHERE learner_id=%s AND model_identity_digest=%s) AS messages""",
+                (LEARNER, session_id, LEARNER, span_embedder.cache_identity))
+            return cur.fetchone()
+
+    assert counts() == {"chunks": 1, "messages": 6}
+    erase(LEARNER, accounts.teacher["id"], confirm_learner_id=LEARNER)
+    assert counts() == {"chunks": 0, "messages": 0}
+
+
+def test_worker_records_prewarm_warning_and_leaves_failed_session_unindexed(unified_store, accounts):
+    runtime = FakeRuntime()
+
+    def fail_messages(texts):
+        if "хз" in texts:
+            raise RuntimeError("embedding service is down")
+        return FakeRuntime.embed(runtime, texts)
+
+    runtime.embed = fail_messages
+    session_id, service, result = _process_archive_session(unified_store, accounts, runtime)
+    assert result["recall_prewarm"] == {"status": "warning", "error_type": "RuntimeError"}
+    assert runtime.embedded, "the failure must occur after computing chunk embeddings"
+    with unified_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT count(*) AS total FROM teachcopilot.unified_conversation_chunks
+            WHERE learner_id=%s AND session_id=%s""", (LEARNER, session_id))
+        assert cur.fetchone()["total"] == 0
+        cur.execute("""SELECT count(*) AS total FROM teachcopilot.unified_conversation_chunk_sessions
+            WHERE learner_id=%s AND session_key=%s""", (LEARNER, session_id))
+        assert cur.fetchone()["total"] == 0
+        cur.execute("""SELECT count(*) AS total FROM teachcopilot.personal_graph_source_embedding_cache
+            WHERE learner_id=%s""", (LEARNER,))
+        assert cur.fetchone()["total"] == 0
+    runtime.embed = lambda texts: FakeRuntime.embed(runtime, texts)
+    recall = service.recall(LEARNER, accounts.student["id"], "хомяк")
+    assert recall["sources"] and recall["diagnostics"]["span_rerank"]["applied"]
+
+
+def test_worker_retries_both_stale_jobs_when_the_second_is_already_queued(unified_store, accounts):
+    store = unified_store
+    actor = accounts.teacher["id"]
+    first, second = [store.enqueue_memory_job(LEARNER, TOPIC, "memory_update", actor_id=actor,
+                                              idempotency_key=key) for key in ("first", "second")]
+    store.add_memory_source(LEARNER, TOPIC, "Новая заметка учителя.", actor, approved=True)
+    worker = MemoryWorker(store, FakeRuntime())
+
+    assert worker.run_once()["id"] == first["id"]
+    for job in (first, second):
+        stale = store.get_memory_job(job["id"])
+        assert stale["status"] == "failed" and "stale_revision" in stale["error"]
+
+    for job in (first, second):
+        retry = worker.run_once()
+        assert retry is not None, f"missing retry for {job['id']}"
+        assert retry["status"] == "completed", retry["error"]
+        assert retry["payload"] == {"stale_retry": 1, "retry_of": job["id"]}
+        assert retry["idempotency_key"] == f"stale-retry:{job['id']}"
+    assert worker.run_once() is None
+
+
+def test_worker_completes_committed_session_run_after_source_revision_changes(unified_store, accounts,
+                                                                             monkeypatch):
+    store = unified_store
+    actor = accounts.teacher["id"]
+    session_id = seeded_completed_session(store, accounts)
+    job = store.enqueue_memory_job(
+        LEARNER, TOPIC, "session_process",
+        {"learning_session_id": session_id, "client_request_id": "committed-processing"},
+        actor_id=actor, method="personal_memory", idempotency_key="session-process:committed")
+    model = RecordingModelCall()
+    runtime = FakeRuntime()
+    service = build_service(store, accounts, runtime=runtime, model_call=model)
+    worker = MemoryWorker(store, runtime, unified_memory_factory=lambda *args, **kwargs: service)
+    finish = store.finish_memory_job
+
+    def finish_after_revision_change(job_id, **kwargs):
+        if job_id == job["id"]:
+            run = store.latest_unified_run(LEARNER, session_id)
+            assert run["status"] == "completed" and run["id"] == kwargs["result"]["run_id"]
+            store.add_memory_source(LEARNER, TOPIC, "Заметка после обработки.", actor, approved=True)
+            assert store.get_learner_source_revision(LEARNER) > job["source_revision"]
+        return finish(job_id, **kwargs)
+
+    monkeypatch.setattr(store, "finish_memory_job", finish_after_revision_change)
+    finished = worker.run_once()
+    client = TestClient(create_app(store=store, runtime=runtime))
+    login = client.post("/auth/login", json={"email": accounts.student["email"],
+                                           "password": accounts.password})
+    assert login.status_code == 200, login.text
+    result = client.get(f"/learners/{LEARNER}/learning-sessions/{session_id}/processing-result",
+                        headers={"Authorization": "Bearer " + login.json()["access_token"]})
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == finished["status"] == "completed"
+    assert finished["id"] == job["id"] and finished["error"] is None
+    assert result.json()["run_id"] == finished["result"]["run_id"]
+    assert worker.run_once() is None
+    assert [call["purpose"] for call in model.calls] == [SUMMARY_CHUNK_PROMPT, EXTRACT_PROMPT,
+                                                          SUMMARY_REDUCE_PROMPT]
+
+
 def test_process_session_summary_coverage_and_idempotency(unified_store, accounts):
     service = build_service(unified_store, accounts, model_call=RecordingModelCall())
     session_id = seeded_completed_session(unified_store, accounts)
@@ -404,7 +590,7 @@ def test_process_session_summary_coverage_and_idempotency(unified_store, account
                                      request_id="proc-1")
     assert result["status"] == "completed" and result["provisional"] is False
     assert result["source_fingerprint"] and result["model_identity"].startswith("gemma4:12b@")
-    assert result["prompt_recipe"].startswith("unified_memory_v1:")
+    assert result["prompt_recipe"].startswith("unified_memory_v2:")
     summary = result["summary"]
     assert summary["summary_id"] and not summary["provisional"]
     for heading in ("Что изучали", "Что получилось", "Что стоит повторить", "Следующий шаг"):
@@ -519,6 +705,92 @@ def test_process_session_extraction_rules_end_to_end(unified_store, accounts):
                                                                "preference": []}
 
 
+def test_extraction_context_links_repeated_errors_and_replaces_preferences(unified_store, accounts):
+    teacher_id = accounts.teacher["id"]
+    student_id = accounts.student["id"]
+    first_error = "А 2/5 + 1/5 тогда будет 3/10?"
+    second_error = "Давай ещё раз. 3/8 + 2/8 = 5/16?"
+    first_preference = "Покажи сначала ответ, а потом объясни."
+    new_preference = "Больше не показывай сначала ответ. Теперь я хочу сначала сам попробовать."
+    title = unified_store.catalog()[TOPIC]["title_ru"]
+
+    class ContextModelCall(RecordingModelCall):
+        def __call__(self, messages, purpose, schema):
+            if purpose != EXTRACT_PROMPT:
+                return super().__call__(messages, purpose, schema)
+            prompt = messages[0]["content"]
+            payload = json.loads(messages[-1]["content"])
+            assert payload["session_topic"] == {"topic_id": TOPIC, "title": title}
+            assert "Russian" in prompt
+            assert "supporting_evidence" in schema["properties"]["candidates"]["items"]["properties"]
+            current_id = payload["source_ids"][0]
+            assert payload["chunk_sources_untrusted"][0]["source_id"] == current_id
+            assert payload["chunk_sources_untrusted"][0]["author_role"] == "student"
+            transcript = payload["transcript_chunk_untrusted"]
+            earlier = payload["earlier_student_utterances_untrusted"]
+            preferences = payload["durable_facts_untrusted"]["preferences"]
+            changes, candidates = [], []
+
+            def preference(operation, value, quote):
+                return {"category": "preference", "operation": operation, "value": value,
+                        "scope": "durable", "explicit_durable": True, "source_id": current_id,
+                        "evidence_text": quote}
+
+            if first_preference in transcript:
+                assert not earlier
+                changes.append(preference("add", "сначала ответ", first_preference))
+            else:
+                assert any(item["value"] == "сначала ответ" for item in preferences)
+                assert all("слова ассистента" not in item["text"] for item in earlier)
+                assert all("чужой ответ" not in item["text"] for item in earlier)
+                previous = next(item for item in earlier if item["text"] == first_error)
+                if second_error in transcript:
+                    candidates.append({
+                        "category": "error_pattern",
+                        "proposed_value": {"topic_id": TOPIC, "error_tag": "складывает знаменатели",
+                                           "note": "Складывает знаменатели одинаковых дробей."},
+                        "source_id": current_id, "evidence_text": second_error,
+                        "supporting_evidence": {"source_id": previous["source_id"],
+                                                "evidence_text": first_error},
+                    })
+                if new_preference in transcript:
+                    changes.extend([preference("remove", "сначала ответ", new_preference),
+                                    preference("add", "сначала сам попробовать", new_preference)])
+            return json.dumps({"changes": changes, "candidates": candidates}, ensure_ascii=False)
+
+    other_student = unified_store.create_student_account(
+        "extraction-other@synthetic.test", "Другой ученик", hash_password(accounts.password),
+        OTHER_LEARNER, teacher_id)
+    other = new_session(unified_store, accounts, learner=OTHER_LEARNER, actor=other_student["id"])
+    unified_store.reserve_chat_message(other, OTHER_LEARNER, "other-1", "чужой ответ", other_student["id"])
+    unified_store.complete_chat_message(other, "other-1", "Чужая беседа")
+    unified_store.complete_learning_session(other, OTHER_LEARNER, other_student["id"])
+
+    service = build_service(unified_store, accounts, model_call=ContextModelCall())
+    results = []
+    for index, texts in enumerate(((first_preference, first_error), (second_error,), (new_preference,))):
+        session_id = new_session(unified_store, accounts)
+        for turn, student_text in enumerate(texts):
+            exchange(unified_store, accounts, session_id, f"context-{turn}",
+                     student_text, "Это слова ассистента.")
+        unified_store.complete_learning_session(session_id, LEARNER, student_id)
+        results.append(service.process_session(LEARNER, teacher_id, session_id,
+                                               request_id=f"extract-context-{index}"))
+
+    first, repeated, replacement = results
+    assert all(result["status"] == "completed" for result in results)
+    assert first["academic_candidates"] == []
+    candidate, = repeated["academic_candidates"]
+    assert candidate["status"] == "pending" and candidate["category"] == "error_pattern"
+    assert [ref["text"] for ref in candidate["source_refs"]] == [second_error, first_error]
+    assert len({ref["session_id"] for ref in candidate["source_refs"]}) == 2
+    assert {(item["operation"], item["status"]) for item in replacement["personal_changes"]} == {
+        ("remove", "applied"), ("add", "applied")}
+    preferences = service.fast_memory(LEARNER, teacher_id)["personal"]["preferences"]
+    assert "сначала ответ" not in {item["value"] for item in preferences}
+    assert "сначала сам попробовать" in {item["value"] for item in preferences}
+
+
 def test_active_session_processing_is_teacher_only_and_marks_provisional(unified_store, accounts):
     service = build_service(unified_store, accounts, model_call=RecordingModelCall())
     session_id = new_session(unified_store, accounts)
@@ -564,6 +836,61 @@ def test_second_learner_isolation_in_processing_and_recall(unified_store, accoun
 
 
 # ------------------------------------------------------------- change review
+def test_accepted_academic_candidates_reach_lesson_generation(unified_store, accounts):
+    from local_app.lesson_agent.generation import generate_lesson
+
+    teacher_id = accounts.teacher["id"]
+    service = build_service(unified_store, accounts)
+    session_id = seeded_completed_session(unified_store, accounts)
+    source = unified_store.unified_session_snapshot(LEARNER, session_id)["sources"][0]
+    evidence_ref = {"kind": "conversation_source", "source_id": source["source_id"]}
+    entries = [
+        ("error_pattern", "error_tag", "складывает знаменатели"),
+        ("knowledge_observation", "note", "Сравнивает равные доли."),
+        ("learning_goal", "note", "Научиться сравнивать дроби."),
+    ]
+    candidates = [
+        unified_store.insert_academic_candidate(
+            LEARNER, category=category, proposed_value={"topic_id": TOPIC, key: text},
+            source_refs=[evidence_ref], session_id=session_id)
+        for category, key, text in entries
+    ]
+    card_errors = service.fast_memory(LEARNER, teacher_id)["learning"]["errors"]
+    assert not any(item.get("error_tag") == entries[0][2] for item in card_errors)
+    card_error = next(item for item in card_errors if item["topic_id"] == TOPIC)
+    duplicate = unified_store.insert_academic_candidate(
+        LEARNER, category="error_pattern",
+        proposed_value={"topic_id": TOPIC, "error_tag": card_error["error_tag"].upper()},
+        source_refs=[evidence_ref], session_id=session_id)
+    listing = service.list_changes(LEARNER, teacher_id)
+    service.review_changes(
+        LEARNER, teacher_id, expected_revision=listing["revision"], request_id="accept-academic",
+        actions=[{"id": item["id"], "action": "accept"} for item in [*candidates, duplicate]])
+
+    fast = service.fast_memory(LEARNER, teacher_id)
+    assert [item for item in fast["learning"]["errors"]
+            if item["error_tag"].casefold() == card_error["error_tag"].casefold()] == [card_error]
+    for section, key, candidate, (_, _, text) in zip(
+        ("errors", "confirmed_observations", "goals"), ("error_tag", "notes", "goal"),
+        candidates, entries,
+    ):
+        fact, = [item for item in fast["learning"][section] if item.get(key) == text]
+        assert fact["topic_id"] == TOPIC
+        assert fact["origin"] == "teacher_accepted_candidate"
+        assert {"kind": "academic_candidate", "candidate_id": str(candidate["id"])} in fact["source_refs"]
+        assert evidence_ref in fact["source_refs"]
+
+    calls = []
+
+    def lesson_model(messages, purpose, schema):
+        calls.append(messages)
+        return LESSON_TEXT
+
+    generate_lesson(lesson_model, profile={"grade": 4, "language": "ru"}, topic_id=TOPIC,
+                    topic="Дроби", minutes=20, fast_memory=fast)
+    assert all(text in calls[0][1]["content"] for _, _, text in entries)
+
+
 def test_list_changes_and_teacher_review_actions(unified_store, accounts):
     service = build_service(unified_store, accounts, model_call=RecordingModelCall())
     session_id = seeded_completed_session(unified_store, accounts)
@@ -650,7 +977,54 @@ def test_review_revert_of_applied_personal_change(unified_store, accounts):
                if event["status"] == "reverted" and event["reverts_id"] == applied["id"]) == 1
 
 
+def test_reverting_processed_personal_change_preserves_evidence_and_source_refs(unified_store, accounts):
+    service = build_service(unified_store, accounts, model_call=RecordingModelCall())
+    session_id = seeded_completed_session(unified_store, accounts)
+    service.process_session(LEARNER, accounts.teacher["id"], session_id, request_id="process-before-revert")
+    applied = next(change for change in unified_store.list_personal_changes(LEARNER)
+                   if change["status"] == "applied")
+    assert applied["evidence"] and applied["source_refs"]
+
+    outcome = unified_store.revert_personal_change(LEARNER, applied["id"], accounts.teacher["id"])
+
+    assert outcome["reverted"]
+    reverted = unified_store.get_personal_change(LEARNER, outcome["revert_id"])
+    assert reverted["evidence"] == applied["evidence"]
+    assert reverted["source_refs"] == applied["source_refs"]
+
+
 # --------------------------------------------------------------------- recall
+def test_recall_packs_approved_teacher_correction_with_student_quote(unified_store, accounts):
+    session_id = new_session(unified_store, accounts)
+    original_text = "Решил 7 примеров из 10 без ошибок."
+    assistant_text = "Ты решил 7 примеров из 10 без ошибок."
+    correction_text = "Дома без ошибок решено 5 примеров из 10."
+    exchange(unified_store, accounts, session_id, "count", original_text, assistant_text)
+    unified_store.complete_learning_session(session_id, LEARNER, accounts.student["id"])
+    target = next(row["source_id"] for row in
+                  unified_store.get_own_conversation_messages(LEARNER, accounts.student["id"])
+                  if row["text"] == original_text)
+    correction = unified_store.correct_memory_source(
+        LEARNER, target, correction_text, accounts.teacher["id"],
+        expected_revision=unified_store.get_revision(LEARNER),
+        expected_source_revision=unified_store.get_learner_source_revision(LEARNER),
+        client_correction_id="count-correction")
+    service = build_service(unified_store, accounts)
+    question = "Сколько примеров из 10 я решил без ошибок?"
+    result = service.recall(LEARNER, accounts.student["id"], question)
+    messages = json.loads(result["system_text"])["messages"]
+    original = next(row for row in messages if row["text"] == original_text)
+    assert original["corrected"] is True
+    assert original["correction"] == {"author_role": "teacher", "text": correction_text}
+    assert next(row for row in messages if row["text"] == assistant_text)["usage"] == "context_only"
+    assert next(row for row in result["sources"] if row["source_id"] == target)["superseded_by"] == correction["source"]["id"]
+    assert len(result["system_text"].encode("utf-8")) <= 4000
+
+    teacher_recall = service.recall(LEARNER, accounts.teacher["id"], question)
+    assert original_text not in teacher_recall["system_text"]
+    assert correction_text not in teacher_recall["system_text"]
+
+
 def test_recall_persisted_rrf_and_scope(unified_store, accounts):
     runtime = FakeRuntime()
     service = build_service(unified_store, accounts, runtime=runtime)
@@ -732,3 +1106,145 @@ def test_queue_constraints_accept_new_job_kinds(unified_store, accounts):
         unified_store.enqueue_memory_job(
             LEARNER, TOPIC, "memory_update", {}, actor_id=accounts.teacher["id"],
             method="personal_memory", idempotency_key="old-kind-personal-memory")
+
+
+def test_process_session_validates_candidate_topic_and_author_and_rewrites_unambiguous(unified_store, accounts):
+    class MixedCandidateModelCall(RecordingModelCall):
+        def __call__(self, messages, purpose, schema):
+            if purpose != EXTRACT_PROMPT:
+                return super().__call__(messages, purpose, schema)
+            payload = json.loads(messages[-1]["content"])
+            source_ids = payload["source_ids"]
+            transcript = payload.get("transcript_chunk_untrusted") or ""
+            if "Правка учителя" in transcript:
+                return json.dumps({"changes": [], "candidates": [{
+                    "category": "knowledge_observation",
+                    "proposed_value": {"topic_id": TOPIC, "note": "из правки учителя"},
+                    "source_id": source_ids[0], "evidence_text": "Пух",
+                }]}, ensure_ascii=False)
+            student_src = source_ids[0]
+            assist_src = source_ids[1]
+            candidates = [
+                # Assistant utterance must be dropped with candidate_evidence_not_learner.
+                {"category": "learning_goal",
+                 "proposed_value": {"topic_id": TOPIC, "note": "from assistant"},
+                 "source_id": assist_src, "evidence_text": "числитель"},
+                # Invented topic must be dropped with candidate_topic_invalid.
+                {"category": "learning_goal",
+                 "proposed_value": {"topic_id": "fractions_addition", "note": "invented topic"},
+                 "source_id": student_src, "evidence_text": "хомяк"},
+                # Conflicting catalog topic must be dropped with candidate_topic_invalid.
+                {"category": "knowledge_observation",
+                 "proposed_value": {"topic_id": "math.g3.numbers", "note": "other catalog topic"},
+                 "source_id": student_src, "evidence_text": "хомяк"},
+                # Empty/missing topic rewrites unambiguously to the session topic.
+                {"category": "knowledge_observation",
+                 "proposed_value": {"note": "путает числитель"},
+                 "source_id": student_src, "evidence_text": "У меня есть хомяк"},
+            ]
+            return json.dumps({"changes": [], "candidates": candidates}, ensure_ascii=False)
+
+    session_id = new_session(unified_store, accounts, topic=TOPIC)
+    exchange(unified_store, accounts, session_id, "b3-msg-1",
+             "У меня есть хомяк, я путаю числитель и знаменатель.",
+             "Отлично! Числитель сверху.")
+    unified_store.complete_learning_session(session_id, LEARNER, accounts.student["id"])
+    with unified_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM teachcopilot.memory_jobs WHERE kind='memory_update' AND learner_id=%s",
+                    (LEARNER,))
+    target = next(source["source_id"] for source in
+                  unified_store.unified_session_snapshot(LEARNER, session_id)["sources"]
+                  if source["author_role"] == "student")
+    unified_store.correct_memory_source(
+        LEARNER, target, "Правка учителя: хомяка зовут Пух, тему усвоил.", accounts.teacher["id"],
+        expected_revision=unified_store.get_revision(LEARNER),
+        expected_source_revision=unified_store.get_learner_source_revision(LEARNER),
+        client_correction_id="b3-corr-1")
+
+    service = build_service(unified_store, accounts, model_call=MixedCandidateModelCall())
+    result = service.process_session(LEARNER, accounts.teacher["id"], session_id,
+                                     request_id="b3-proc-1")
+    warning_codes = [w["code"] for w in result["warnings"]]
+    assert "candidate_evidence_not_learner" in warning_codes
+    assert warning_codes.count("candidate_topic_invalid") == 2
+    assert len(result["academic_candidates"]) == 2
+    assert all(c["proposed_value"]["topic_id"] == TOPIC for c in result["academic_candidates"])
+    assert all(c["source_refs"][0]["author_role"] != "assistant"
+               for c in result["academic_candidates"])
+    assert "fractions_addition" not in json.dumps(result["academic_candidates"], ensure_ascii=False)
+
+    # A session without a specific topic ("general") accepts known catalog topics
+    # and drops invented topics.
+    class GeneralTopicModelCall(RecordingModelCall):
+        def __call__(self, messages, purpose, schema):
+            if purpose != EXTRACT_PROMPT:
+                return super().__call__(messages, purpose, schema)
+            student_src = json.loads(messages[-1]["content"])["source_ids"][0]
+            return json.dumps({"changes": [], "candidates": [
+                {"category": "knowledge_observation",
+                 "proposed_value": {"topic_id": TOPIC, "note": "знает дроби"},
+                 "source_id": student_src, "evidence_text": "решал дроби"},
+                {"category": "learning_goal",
+                 "proposed_value": {"topic_id": "fractions_addition", "note": "выдумка"},
+                 "source_id": student_src, "evidence_text": "решал дроби"},
+            ]}, ensure_ascii=False)
+
+    general_session = new_session(unified_store, accounts, topic="general")
+    exchange(unified_store, accounts, general_session, "b3-gen-1",
+             "Я вчера решал дроби и задачи.", "Отлично!")
+    unified_store.complete_learning_session(general_session, LEARNER, accounts.student["id"])
+    with unified_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM teachcopilot.memory_jobs WHERE kind='memory_update' AND learner_id=%s",
+                    (LEARNER,))
+    gen_service = build_service(unified_store, accounts, model_call=GeneralTopicModelCall())
+    gen_result = gen_service.process_session(LEARNER, accounts.teacher["id"], general_session,
+                                             request_id="b3-gen-proc")
+    assert any(w["code"] == "candidate_topic_invalid" for w in gen_result["warnings"])
+    assert len(gen_result["academic_candidates"]) == 1
+    assert gen_result["academic_candidates"][0]["proposed_value"]["topic_id"] == TOPIC
+
+
+def test_processing_result_student_projection_omits_candidates_and_personal_evidence(unified_store, accounts):
+    class ProjectionModelCall(RecordingModelCall):
+        def __call__(self, messages, purpose, schema):
+            if purpose != EXTRACT_PROMPT:
+                return super().__call__(messages, purpose, schema)
+            student_src = json.loads(messages[-1]["content"])["source_ids"][0]
+            return json.dumps({
+                "changes": [{
+                    "category": "preference", "operation": "add", "value": "примеры с животными",
+                    "scope": "durable", "explicit_durable": False,
+                    "source_id": student_src, "evidence_text": "хомяк"},
+                ],
+                "candidates": [{
+                    "category": "knowledge_observation",
+                    "proposed_value": {"topic_id": TOPIC, "note": "Путает числитель и знаменатель."},
+                    "source_id": student_src, "evidence_text": "числитель"},
+                ],
+            }, ensure_ascii=False)
+
+    session_id = new_session(unified_store, accounts, topic=TOPIC)
+    exchange(unified_store, accounts, session_id, "b3-proj-1",
+             "У меня есть хомяк, я путаю числитель и знаменатель.",
+             "Давай разберём числитель.")
+    unified_store.complete_learning_session(session_id, LEARNER, accounts.student["id"])
+    with unified_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM teachcopilot.memory_jobs WHERE kind='memory_update' AND learner_id=%s",
+                    (LEARNER,))
+    service = build_service(unified_store, accounts, model_call=ProjectionModelCall())
+    service.process_session(LEARNER, accounts.teacher["id"], session_id, request_id="b3-proj-run")
+
+    teacher_view = service.processing_result(LEARNER, accounts.teacher["id"], session_id)
+    assert teacher_view["available"] is True and teacher_view["summary"]["text"]
+    assert teacher_view["academic_candidates"]
+    assert teacher_view["personal_changes"] and teacher_view["personal_changes"][0]["evidence"]
+
+    student_view = service.processing_result(LEARNER, accounts.student["id"], session_id)
+    assert student_view["available"] is True and student_view["status"] == "completed"
+    assert student_view["summary"]["text"] == teacher_view["summary"]["text"]
+    assert "academic_candidates" not in student_view
+    assert "personal_changes" not in student_view
+
+    teacher_only_session = new_session(unified_store, accounts, actor=accounts.teacher["id"])
+    with pytest.raises(PermissionError):
+        service.processing_result(LEARNER, accounts.student["id"], teacher_only_session)

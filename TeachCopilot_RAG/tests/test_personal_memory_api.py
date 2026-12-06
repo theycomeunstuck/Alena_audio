@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from local_app.api import create_app
 from local_app.personal_memory import PersonalMemoryStale
+from local_app.rag import RagService
 from tests.test_personal_graph_integration import Journal, LocalRag
 from tests.test_personal_memory_service import MemoryProvider, MemoryRuntime, MemoryStore
 from tests.test_personal_memory_store import context_for, state_for
@@ -295,3 +296,157 @@ def test_disabled_feature_uses_tail_default_and_skips_summary_materialization(mo
     assert response.json()["default_method"] == "tail"
     assert response.json()["session_summaries"] is None
     assert client.post("/v1/chat/completions", json=chat_payload()).status_code == 503
+
+
+class _PromptRag(RagService):
+    def search(self, *args, **kwargs):
+        return [{"id": "mat-1", "title": "Дроби", "content": "Учебный материал по дробям."}]
+
+
+class _RecordingChatRuntime(MemoryRuntime):
+    def __init__(self, store, enabled=True, *, context_tokens=16384):
+        super().__init__(store, enabled=enabled)
+        self.context_tokens = context_tokens
+        self.settings = SimpleNamespace(
+            chat_model="gemma4:12b", embedding_model="bge-m3",
+            ollama_url="http://127.0.0.1:11435",
+            personal_memory_enabled=enabled,
+            experimental_personal_graph_enabled=True,
+            context_tokens=context_tokens,
+        )
+        self.recorded_prompts = []
+
+    def resolve_chat_query(self, query, history, subject_id, **kwargs):
+        return {
+            "in_scope": True, "uses_prior_context": False,
+            "uses_approved_memory": kwargs.get("approved_memory") is not None,
+            "personal_memory_recall": False,
+            "search_query": query,
+        }
+
+    def chat(self, messages, response_format=None, **kwargs):
+        import json as _json
+        self.recorded_prompts.append(deepcopy(messages))
+        return {
+            "done": True,
+            "message": {"role": "assistant", "content": _json.dumps(
+                {"answer": "Продолжим разбор дробей.", "citations": []}, ensure_ascii=False)},
+            "prompt_eval_count": 120, "eval_count": 25,
+        }
+
+
+def _default_chat_client(store, *, context_tokens=16384):
+    settings = SimpleNamespace(
+        chat_model="gemma4:12b", embedding_model="bge-m3",
+        personal_memory_enabled=True, experimental_personal_graph_enabled=True,
+        context_tokens=context_tokens,
+    )
+    runtime = _RecordingChatRuntime(store, context_tokens=context_tokens)
+    rag = _PromptRag(store, runtime, settings)
+    app = create_app(
+        settings=settings, store=store, runtime=runtime, rag_service=rag,
+        chat_response_journal=Journal(), personal_memory_factory=MemoryProvider,
+    )
+    return TestClient(app, headers={"Authorization": "Bearer test"}), runtime
+
+
+@pytest.mark.parametrize("metadata", [{}, {"memory_method": "tail"}])
+def test_default_chat_includes_approved_personal_memory_in_prompt_without_409(metadata):
+    store = SessionStore()
+    approve(store)
+    store.snapshot["versions"][0]["context"]["text"] = (
+        "Одобренная память: ученик допустил ошибку 2/5 + 1/5 = 3/10."
+    )
+    client, runtime = _default_chat_client(store)
+
+    response = client.post("/v1/chat/completions", json={
+        "learner_id": "learner-a",
+        "learning_session_id": "session-1",
+        "client_message_id": "default-pm-msg",
+        "messages": [{"role": "user", "content": "Продолжим тему?"}],
+        **({"metadata": metadata} if metadata else {}),
+    })
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["memory_version_id"] == "version-1"
+    assert body["memory_stale"] is False
+    assert "memory_method" not in body
+    assert "retrieve" not in store.events
+    system_prompt = runtime.recorded_prompts[-1][0]["content"]
+    assert "<approved_memory_untrusted>" in system_prompt
+    approved_block = system_prompt.split("<approved_memory_untrusted>\n", 1)[1].split(
+        "\n</approved_memory_untrusted>", 1)[0]
+    assert "2/5 + 1/5 = 3/10" in approved_block
+
+
+def test_default_chat_allows_unapproved_or_stale_personal_memory_and_keeps_tail_and_budget():
+    # Unapproved / absent memory: no 409 and no approved memory block.
+    empty_store = SessionStore()
+    empty_client, empty_runtime = _default_chat_client(empty_store)
+    empty_resp = empty_client.post("/v1/chat/completions", json={
+        "learner_id": "learner-a", "learning_session_id": "session-1",
+        "client_message_id": "m-empty", "messages": [{"role": "user", "content": "Что дальше?"}],
+    })
+    assert empty_resp.status_code == 200
+    assert empty_resp.json()["memory_version_id"] is None
+    assert "<approved_memory_untrusted>" not in empty_runtime.recorded_prompts[-1][0]["content"]
+
+    # personal_graph-only approval is NOT enabled in default chat.
+    graph_store = SessionStore()
+    graph_store.snapshot["versions"] = [{
+        "id": "pg-1", "version_id": "pg-1", "method": "personal_graph",
+        "approved": True, "topic_id": "math.test", "base_revision": 1,
+        "state": {"method": "personal_graph"},
+        "context": {"method": "personal_graph", "text": "SECRET GRAPH", "sources": []},
+    }]
+    graph_client, graph_runtime = _default_chat_client(graph_store)
+    graph_resp = graph_client.post("/v1/chat/completions", json={
+        "learner_id": "learner-a", "learning_session_id": "session-1",
+        "client_message_id": "m-graph", "messages": [{"role": "user", "content": "Что дальше?"}],
+    })
+    assert graph_resp.status_code == 200
+    assert graph_resp.json()["memory_version_id"] is None
+    assert "SECRET GRAPH" not in graph_runtime.recorded_prompts[-1][0]["content"]
+
+    # Stale personal_memory: still 200 (no 409) with memory_stale=True and memory in prompt.
+    stale_store = SessionStore()
+    approve(stale_store)
+    stale_store.snapshot["versions"][0]["stale"] = True
+    stale_store.snapshot["versions"][0]["context"]["text"] = "Устаревшая память по теме. " * 200  # >4000 chars, <=12k bytes
+    stale_client, stale_runtime = _default_chat_client(stale_store, context_tokens=16384)
+    stale_resp = stale_client.post("/v1/chat/completions", json={
+        "learner_id": "learner-a", "learning_session_id": "session-1",
+        "client_message_id": "m-stale", "messages": [{"role": "user", "content": "Что дальше?"}],
+    })
+    assert stale_resp.status_code == 200, stale_resp.text
+    assert stale_resp.json()["memory_stale"] is True
+    assert "Устаревшая память по теме." in stale_runtime.recorded_prompts[-1][0]["content"]
+
+    # Exceeding approved-memory budget still fails explicitly instead of bypassing budget.
+    oversized_store = SessionStore()
+    approve(oversized_store)
+    oversized_store.snapshot["versions"][0]["context"]["text"] = "я" * 7000  # 14000 bytes > 12000 limit at 16k
+    oversized_client, _ = _default_chat_client(oversized_store, context_tokens=16384)
+    oversized_resp = oversized_client.post("/v1/chat/completions", json={
+        "learner_id": "learner-a", "learning_session_id": "session-1",
+        "client_message_id": "m-oversized", "messages": [{"role": "user", "content": "Что дальше?"}],
+    })
+    assert oversized_resp.status_code == 502
+
+    # tail-approved memory keeps working.
+    tail_store = SessionStore()
+    tail_store.snapshot["versions"] = [{
+        "id": "tail-1", "version_id": "tail-1", "method": "tail",
+        "approved": True, "topic_id": "math.test", "base_revision": 1,
+        "state": {"method": "tail", "topic_id": "math.test"},
+        "context": {"method": "tail", "text": "ОДОБРЕНО ЧЕРЕЗ TAIL", "sources": [], "evidence_ids": []},
+    }]
+    tail_client, tail_runtime = _default_chat_client(tail_store)
+    tail_resp = tail_client.post("/v1/chat/completions", json={
+        "learner_id": "learner-a", "learning_session_id": "session-1",
+        "client_message_id": "m-tail", "messages": [{"role": "user", "content": "Что дальше?"}],
+    })
+    assert tail_resp.status_code == 200
+    assert tail_resp.json()["memory_version_id"] == "tail-1"
+    assert "ОДОБРЕНО ЧЕРЕЗ TAIL" in tail_runtime.recorded_prompts[-1][0]["content"]

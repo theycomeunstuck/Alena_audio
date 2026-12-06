@@ -1,4 +1,5 @@
 """Authenticated own-history, timezone, daily check-in and chat API contracts."""
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -7,10 +8,15 @@ from fastapi.testclient import TestClient
 
 from local_app.api import create_app
 from local_app.checkins import CheckinConflict
+from local_app.config import Settings
+from local_app.conversation_retrieval import _select_quotes
+from local_app.rag import RagService
+from local_app.runtime import OllamaRuntime
 from local_app.timezones import validate_timezone
 from tests.test_personal_graph_integration import Journal
-from tests.test_personal_memory_api import ObservedRag, SessionStore
-from tests.test_personal_memory_service import MemoryRuntime
+from tests.test_personal_memory_api import ObservedRag, SessionStore, approve
+from tests.test_personal_memory_routing import LocalReplies, RECALL
+from tests.test_personal_memory_service import MemoryProvider, MemoryRuntime
 
 
 CHECKIN_ID = "00000000-0000-4000-8000-000000000001"
@@ -117,7 +123,7 @@ def test_auth_profile_and_capabilities_follow_actual_store_and_account_role():
     assert response.json()["profile"] == {"display_timezone": "Asia/Tomsk"}
     assert response.json()["features"]["conversation_memory"] is True
     assert response.json()["features"]["daily_checkin"] is True
-    assert response.json()["features"]["personal_memory"] is False
+    assert response.json()["features"]["personal_memory"] is True
 
     store.user["role"] = "teacher"
     assert client.get("/auth/me").json()["features"]["daily_checkin"] is False
@@ -269,6 +275,61 @@ def test_archive_retrieval_callback_is_server_scoped_and_excludes_current_submis
     assert calls[0][:3] == ("learner-a", "student-a", "dragon name")
     assert calls[0][3]["exclude_source_id"] == "current-user-source"
     assert isinstance(calls[0][3]["budget_bytes"], int) and calls[0][3]["budget_bytes"] > 0
+
+
+def test_personal_recall_shares_the_16k_prompt_budget_with_approved_memory(monkeypatch):
+    approved_text = json.dumps({"approved_quote": "я" * 5575}, ensure_ascii=False)
+    session_summary = "Сводка занятия: " + "с" * 100
+    own_summary = "Сводка собственных разговоров: " + "п" * 1440
+
+    class LargeApprovedMemory(MemoryProvider):
+        def chat_context(self, snapshot, learner_id, topic_id, question):
+            return {**super().chat_context(snapshot, learner_id, topic_id, question), "text": approved_text}
+
+    monkeypatch.setattr("local_app.memory_service.session_summary_views", lambda *a, **kw: {
+        "last_seven_sessions": {"sessions": [{"learning_session_id": "previous", "text": session_summary}]}})
+    monkeypatch.setattr("local_app.hierarchical_memory.build_conversation_memory", lambda *a, **kw: {
+        "method": "conversation_history", "system_text": own_summary, "recent_messages": []})
+
+    candidates = [{"source_id": str(i), "role": "user", "text": f"Реплика {i}: " + "р" * 820}
+                  for i in range(6)]
+    hits = [{"source_ids": [row["source_id"]], "spans": []} for row in candidates]
+    full_recall, all_quotes, _, _ = _select_quotes(hits, candidates, 12000)
+    assert len(all_quotes) == len(candidates) and len(full_recall.encode("utf-8")) > 11500
+
+    def retrieve(_store, _runtime, _learner, _actor, _query, *, budget_bytes, **kwargs):
+        text, quotes, _, _ = _select_quotes(hits, candidates, budget_bytes)
+        return {"method": "conversation_retrieval", "system_text": text, "sources": quotes,
+                "evidence_ids": [quote["source_id"] for quote in quotes]}
+
+    monkeypatch.setattr("local_app.conversation_retrieval.retrieve_conversation_context", retrieve)
+    store = ConversationStore()
+    approve(store)
+    settings = Settings(database_url="", context_tokens=16384, personal_memory_enabled=True)
+    replies = LocalReplies(json.dumps(RECALL), "Ты рассказывала о своём драконе.")
+    runtime = OllamaRuntime(settings, session=replies)
+    app = create_app(settings=settings, store=store, runtime=runtime,
+                     rag_service=RagService(store, runtime, settings), chat_response_journal=Journal(),
+                     personal_memory_factory=LargeApprovedMemory, unified_memory_factory=lambda *_: None)
+    client = TestClient(app, headers={"Authorization": "Bearer test"})
+    request = payload(session=True)
+    request["messages"] = request["messages"][-1:]
+    request["metadata"] = {"memory_method": "personal_memory"}
+    response = client.post("/v1/chat/completions", json=request)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answer_routing"]["reason"] == "personal_memory_recall"
+    resolver_request, answer_request = replies.requests
+    for model_request in (resolver_request, answer_request):
+        used = sum(len(message["content"].encode("utf-8")) for message in model_request["messages"])
+        assert used < (16384 - model_request["options"]["num_predict"]) * 2
+    system = answer_request["messages"][0]["content"]
+    assert "<approved_memory_untrusted>\n" + approved_text in system
+    assert session_summary in system and own_summary in system
+    recall_text = system.split("<own_conversation_retrieval_untrusted>\n", 1)[1].split("\n</", 1)[0]
+    quotes = json.loads(recall_text)["messages"]
+    assert 0 < len(quotes) < len(candidates)
+    assert all(quote["text"] in {row["text"] for row in candidates} for quote in quotes)
 
 
 def test_completed_reply_survives_postwrite_summary_failure(monkeypatch):

@@ -115,7 +115,11 @@ by a client is never trusted as authorization.
   (`store.list_unified_summary_versions`).
 - Academic candidates are stored `pending` with `candidate_id`, `category`
   (`knowledge_observation|error_pattern|learning_goal`), `proposed_value`,
-  `source_refs`. The validator discards any proposal containing numeric
+  `source_refs`. For every category and for personal changes, each
+  conversation ref carries the verified quote (`text`, at most 300
+  characters) so the reviewer sees the evidence. Fast memory and prompts get
+  those refs without the quote, except the two quotes of an accepted
+  `error_pattern`. The validator discards any proposal containing numeric
   fields, so the model can never author a mastery delta. Accepting a candidate
   records the teacher decision and applies it through the existing canonical
   teacher-note path: an approved teacher memory source
@@ -129,6 +133,31 @@ by a client is never trusted as authorization.
   claims are never applied; non-explicit durable claims stay `proposed` for
   teacher review. Teacher `revert` appends a reverting event and never
   rewrites history.
+- Auto-apply guard: the quote must consist of whole words and contain every
+  key word of the value (one inflectional ending may differ; a shared prefix
+  is not enough). The source sentence holding the value must carry no
+  temporary marker (`сегодня`, `сейчас`, `пока`) and, for an added or updated
+  interest or preference, no negation (`не`, `нет`, `надоело`, …) or `раньше`.
+  Otherwise the change stays `proposed`. An `error_pattern` candidate needs two
+  different quotes of at least 6 characters, each with a digit, a formula or
+  code token, or two content words.
+- Replacement: a removal plus an addition or update of one category from one
+  evidence source carry a shared `replacement_id`. They are applied or
+  proposed together, saved in one savepoint, and a teacher decision or revert
+  of either half covers both.
+- Replay of `update`: it replaces the most recent value with the same key. The
+  key of a preference is its topic (answer order, pace, visuals, explanation
+  detail; `unified_memory_profile.preference_topic`); a preference of an
+  unrecognized topic replaces nothing, and an interest or avoided theme is its
+  own key. A replacement whose removal paraphrases the saved wording follows
+  the topic of the removal, else of the new value.
+- Corrections supersede facts: when a source of a change or of an accepted
+  candidate is corrected (directly or later in the chain) after the teacher's
+  last decision, the fact leaves fast memory and `list_changes` shows it with
+  `needs_review=true`, `status="needs_review"` and `previous_status`.
+  `accept` confirms it again; `revert` (applied change) or `reject` (proposal
+  or candidate) withdraws it. Processing never auto-applies from a superseded
+  source. Session snapshots and recall quote the newest correction of a chain.
 - `processing_result(...)` returns the latest authorized artifact or an
   explicit `pending` (queued/running job exists), `failed` or `unavailable`
   state; a failed run never masquerades as a valid summary.
@@ -137,7 +166,13 @@ by a client is never trusted as authorization.
   `revert` for applied durable personal changes). `review_changes(...)` is
   teacher-only, validates every `{id, action}`, enforces the category/action
   eligibility rules, uses compare-and-set on the revision from `list_changes`
-  and replays idempotently for already-decided items.
+  and replays idempotently for already-decided items. The list reads items and
+  revision from one `REPEATABLE READ` snapshot. A review is one transaction:
+  it takes the queue lock and the learner row, checks `expected_revision`,
+  applies every action and bumps the revision once (not at all when nothing
+  applied). Any failing action rolls back the whole request.
+- `history_export(..., format, date_from, date_to, offset, limit,
+  include_derived)`: see `MEMORY_CLASSES.md`, section 6.
 
 ## 3. Model interface
 
@@ -258,8 +293,11 @@ uv run --locked python -m pytest tests/test_unified_memory_postgres.py -q
   no held-out calibration was performed, and no quality percentage is claimed.
 - Extraction/summary quality with the real Gemma model is unverified (mock
   and recording models only, per the parallel-work contract).
-- `update` operation for personal changes is validated but the projection
-  treats it as add-if-absent; deduplication relies on value equality.
+- Preference topics for `update` are a small Russian stem list (see section 2);
+  negation and temporary markers are checked per sentence, so some true
+  statements wait for the teacher.
+- A teacher note written when a candidate was accepted stays an approved
+  source if that candidate is later withdrawn after a correction.
 - Summary chunk count grows linearly with transcript length; there is no
   cross-chunk map budget beyond the reduce call's `max_output_tokens`.
 - Answer-section redaction covers Markdown headings matching
@@ -432,8 +470,8 @@ evaluation protocol for B is written into the manifest.
 - The claim lease defaults to 1800 seconds; workers processing very long
   archives should heartbeat via `extend_processing_claim` or pass a longer
   lease.
-- `update` personal-change semantics remain add-if-absent (round-1
-  limitation, kept and documented).
+- `update` personal-change semantics were add-if-absent in round 2; they now
+  replace by key as described in section 2.
 - A synthetic archive is inserted by direct source rows because
   `memory_sources.created_at` is immutable by trigger; the loader mirrors the
   real persistence invariants rather than rewriting history.

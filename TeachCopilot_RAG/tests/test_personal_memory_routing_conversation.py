@@ -1,9 +1,11 @@
 """Automatic own-dialogue context is separate from reviewed source grants."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from local_app.runtime import InvalidQueryResolutionError, bound_conversation_prompt
+from local_app.unified_memory_recall import _lesson_plan_context
 from tests.test_personal_memory_routing import MEMORY, RECALL, TOPIC, build
 
 
@@ -179,6 +181,176 @@ def test_own_context_curricular_answer_stays_local_when_no_lesson_material_is_fo
     result = answer(service, own_context(), query="Объясни числитель.")
     assert result["answer_routing"] == {"backend": "local", "reason": "own_conversation_context"}
     assert "<own_conversation_untrusted>" in session.requests[-1]["messages"][0]["content"]
+
+
+def test_curriculum_and_personal_recall_flags_generate_with_both_contexts():
+    decision = {"in_scope": True, "uses_prior_context": True, "prior_learner_question_index": 0,
+                "search_query": "предпочтения ученика при решении дробей", "personal_memory_recall": True}
+    generated = "Ты предпочитаешь сначала пробовать сам."
+    _, service, session = build(json.dumps(decision), json.dumps({"answer": generated, "citations": ["lesson"]}))
+    material = "При сложении дробей с одинаковыми знаменателями складывают числители."
+    quote = "Сначала я хочу попробовать решить сам."
+    service.search = lambda *args, **kwargs: [{"id": "lesson", "content": material}]
+    calls = []
+
+    def retrieve(query):
+        calls.append(query)
+        return {"method": "conversation_retrieval", "system_text": quote}
+
+    query = "Как я сейчас предпочитаю заниматься: ты показываешь ответ или я пробую сам?"
+    context = own_context([{"role": "user", "content": "Как складывать дроби?"}])
+    result = answer(service, context, query=query, retriever=retrieve)
+    assert result["choices"][0]["message"]["content"] == generated
+    assert result["citations"][0]["id"] == "lesson"
+    assert calls == [query] and len(session.requests) == 2
+    system = session.requests[-1]["messages"][0]["content"]
+    assert "<retrieved_sources_untrusted>" in system and material in system
+    assert "<own_conversation_retrieval_untrusted>\n" + quote + "\n</own_conversation_retrieval_untrusted>" in system
+
+
+@pytest.mark.parametrize("curriculum,student,has_quotes", [
+    (False, True, True), (True, True, True), (False, False, True), (True, True, False),
+])
+def test_lesson_plans_reach_bounded_recall_and_curriculum_prompts_without_becoming_evidence(
+        curriculum, student, has_quotes):
+    decision = ({"in_scope": True, "uses_prior_context": False, "search_query": "Дроби",
+                 "personal_memory_recall": True} if curriculum else RECALL)
+    plan_text = "Задание: разложи дробь на равные части."
+    answer_key = "секретный ключ 237"
+    lesson = f"# Урок\n{plan_text}\n## Ответы\n### Упражнение\n{answer_key}"
+    # A saved plan can still carry spans computed by the old heading parser.
+    section_rows = [{"heading": "Ответы", "start": lesson.index("## Ответы"),
+                     "end": lesson.index("### Упражнение")}]
+    plans = [{"id": "plan-1", "revision": 2, "lesson_text": lesson, "answer_sections": section_rows},
+             {"id": "plan-2", "revision": 2, "lesson_text": "Лишний длинный план " + "д" * 1190}]
+    model_reply = f"Ты говорила: «{plan_text}»"
+    reply = json.dumps({"answer": model_reply, "citations": []}) if curriculum else model_reply
+    _, service, session = build(json.dumps(decision), reply)
+    service.search = lambda *args, **kwargs: []
+
+    def retrieve(query, *, budget_bytes):
+        evidence = ""
+        if has_quotes:
+            evidence = "Сохранённая реплика."
+            evidence += "x" * (budget_bytes - len(evidence.encode("utf-8")) - 700)
+        result = {"method": "conversation_retrieval", "system_text": evidence, "sources": [],
+                  "evidence_ids": [], "diagnostics": {}}
+        _lesson_plan_context(result, SimpleNamespace(search_lesson_plan_context=lambda *a, **k: plans),
+                             "own-learner", query, student_audience=student)
+        return result
+
+    result = answer(service, own_context(), query="Процитируй дословно, что я сказала про дроби?",
+                    retriever=retrieve)
+    prompt = session.requests[-1]["messages"][0]["content"]
+    assert "<lesson_plan_context_untrusted>" in prompt and plan_text in prompt
+    assert "план занятия – только контекст, не доказательство выполнения" in prompt
+    assert (answer_key in prompt) is (not student)
+    assert ("Лишний длинный план" in prompt) is (not has_quotes)
+    assert "plan-1" not in prompt
+    sizing = result["conversation_context"]
+    assert sizing["used_bytes"] <= sizing["limit_bytes"]
+    assert ("Сохранённая реплика." in prompt) is has_quotes
+    if not curriculum:
+        assert result["answer_validation"]["reason"] == "verbatim_quote_unavailable"
+
+
+@pytest.mark.parametrize("context_tokens, memory_bytes", [(8192, 4000), (16384, 12000)])
+def test_oversized_curriculum_prompt_drops_optional_blocks_in_order(context_tokens, memory_bytes):
+    decision = {"in_scope": True, "uses_prior_context": False, "search_query": "Дроби",
+                "personal_memory_recall": False}
+    runtime, service, session = build(json.dumps(decision), '{"answer":"Начнём с примера.","citations":[]}')
+    runtime.context_tokens = context_tokens
+    service.search = lambda *a, **k: [{"id": "material", "content": "материал " * 330}]
+    summary = "сводка " * 480
+    approved = "Д" * (memory_bytes // 2)
+    query = "Объясни дроби. " + "я" * 2000
+    fast = {"method": "unified_fast_memory", "personal": {
+        "interests": [{"value": "космос"}], "preferences": [{"value": "П" * 500}] * 7}}
+    result = service.answer([{"role": "user", "content": query}], subject_id="math", topic_id=TOPIC,
+                            memory_context={**MEMORY, "text": approved}, fast_memory_context=fast,
+                            conversation_context=own_context(text=summary))
+    final = session.requests[-1]["messages"]
+    assert final[-1]["content"] == query
+    assert "<own_conversation_untrusted>" not in final[0]["content"]
+    assert "<unified_fast_memory_untrusted>" not in final[0]["content"]
+    assert (approved in final[0]["content"]) is (context_tokens == 16384)
+    assert "<retrieved_sources_untrusted>" in final[0]["content"]
+    assert result["conversation_context"]["used_bytes"] <= result["conversation_context"]["limit_bytes"]
+
+
+@pytest.mark.parametrize("context_tokens", [8192, 16384])
+def test_guided_prompt_keeps_current_message_and_trims_large_lesson(context_tokens):
+    runtime, service, session = build("Продолжим. [Этап: практика]")
+    runtime.context_tokens = context_tokens
+    latest = {"role": "user", "content": "Вот мой вопрос. " + "я" * 3900}
+    lesson = "Объяснение дробей. " + "д" * 11975 + "\n## Ответы\n### Задание\nСкрытый ключ"
+    result = service.guided_lesson_answer(
+        [{"role": "user", "content": "я" * 4000}, latest], profile={}, lesson_text=lesson,
+        guided_mode=True, stage="practice", fast_memory_text='{"learning_goals":["дроби"]}',
+    )
+    request = session.requests[-1]
+    assert result["_lesson_stage"] == "practice"
+    assert request["messages"][-1] == latest
+    system = request["messages"][0]["content"]
+    assert "Объяснение дробей." in system and "Скрытый ключ" not in system
+    assert len(system.encode("utf-8")) + len(latest["content"].encode("utf-8")) < (context_tokens - 1200) * 2
+
+
+@pytest.mark.parametrize("context_tokens", [8192, 16384])
+def test_creative_archive_budget_reserves_summary(context_tokens):
+    decision = {**SOCIAL, "creative_mode": True, "needs_archive": True}
+    runtime, service, session = build(json.dumps(decision), "Продолжим историю!")
+    runtime.context_tokens = context_tokens
+    calls = []
+
+    def retrieve(query, *, budget_bytes=(context_tokens - 2048) * 2):
+        calls.append(budget_bytes)
+        return {"method": "conversation_retrieval", "system_text": "x" * budget_bytes}
+
+    summary = "сводка " * 180
+    result = answer(service, own_context(text=summary), query="Продолжи нашу историю!", retriever=retrieve)
+    system = session.requests[-1]["messages"][0]["content"]
+    assert summary in system and "<own_conversation_retrieval_untrusted>" in system
+    assert len(calls) == 1 and calls[0] < (context_tokens - 2048) * 2
+    assert result["conversation_context"]["used_bytes"] <= result["conversation_context"]["limit_bytes"]
+
+
+@pytest.mark.parametrize("query", ["Какая подсказка помогла мне перестать складывать знаменатели?",
+                                   "Что мне ТОГДА помогло?"])
+def test_curriculum_past_cue_retrieves_once_within_prompt_budget(query):
+    decision = {"in_scope": True, "uses_prior_context": False, "search_query": "Дроби",
+                "personal_memory_recall": False}
+    _, service, session = build(json.dumps(decision), json.dumps({"answer": "Пример с пиццей.", "citations": []}))
+    service.search = lambda *args, **kwargs: []
+    calls = []
+    quote = "Пиццу разделили на восемь равных кусков."
+
+    def retrieve(query, *, budget_bytes):
+        calls.append(query)
+        assert budget_bytes >= len(quote.encode("utf-8"))
+        evidence = quote + "x" * (budget_bytes - len(quote.encode("utf-8")))
+        return {"method": "conversation_retrieval", "system_text": evidence}
+
+    result = answer(service, own_context(), query=query, retriever=retrieve)
+    assert calls == [query]
+    assert result["conversation_context"]["used_bytes"] == result["conversation_context"]["limit_bytes"]
+    system = session.requests[-1]["messages"][0]["content"]
+    assert "<own_conversation_retrieval_untrusted>\n" + quote in system
+    assert "не утверждай, что тему никогда не обсуждали" in system
+
+
+@pytest.mark.parametrize("query", ["Объясни числитель.", "Напомнишь правило сложения дробей?"])
+def test_curriculum_without_past_cue_skips_retriever(query):
+    decision = {"in_scope": True, "uses_prior_context": False, "search_query": "Дроби",
+                "personal_memory_recall": False}
+    _, service, session = build(json.dumps(decision), json.dumps({"answer": "Начнём с примера.", "citations": []}))
+    service.search = lambda *args, **kwargs: []
+
+    def unexpected(query):
+        raise AssertionError("Ordinary curriculum questions must not retrieve the archive")
+
+    answer(service, own_context(), query=query, retriever=unexpected)
+    assert "<own_conversation_retrieval_untrusted>" not in session.requests[-1]["messages"][0]["content"]
 
 
 @pytest.mark.parametrize("context_tokens", [8192, 16384, 32768])

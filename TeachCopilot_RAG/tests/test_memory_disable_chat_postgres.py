@@ -59,14 +59,10 @@ def test_disabled_memory_with_real_postgres_preserves_chat_and_hides_context(flo
     rows = store.list_learning_messages(session["id"])
     assert [row["content"] for row in rows] == ["Старое сообщение про дракона.", "Старый ответ.",
                                                   "Текущий вопрос.", "Покажи следующий шаг."]
-    summaries = saved_summaries(store, learner, actor)
-    assert {row["kind"] for row in summaries} == {"day", "rolling7"}
-    day = next(row["payload"] for row in reversed(summaries) if row["kind"] == "day")
-    assert day["source_count"] == 4
-    assert "Текущий вопрос." in day["text"]
+    assert saved_summaries(store, learner, actor) == []
     assert client.post("/v1/chat/completions", headers=headers, json=payload).status_code == 200
     assert len(rag.calls) == 1
-    assert saved_summaries(store, learner, actor) == summaries
+    assert saved_summaries(store, learner, actor) == []
     archive = client.get(f"/learners/{learner}/conversation-history", headers=headers)
     assert archive.status_code == 200
     assert {"Старое сообщение про дракона.", "Текущий вопрос."} <= {
@@ -83,9 +79,13 @@ def test_disabled_memory_with_real_postgres_preserves_chat_and_hides_context(flo
     assert restored.status_code == 200, restored.text
     assert "Старое сообщение про дракона." in str(rag.calls[-1][1]["conversation_context"])
     assert "Текущий вопрос." in str(rag.calls[-1][1]["conversation_context"])
+    summaries = saved_summaries(store, learner, actor)
+    assert {row["kind"] for row in summaries} == {"day", "rolling7"}
+    day = next(row["payload"] for row in reversed(summaries) if row["kind"] == "day")
+    assert day["source_count"] == 6 and "Текущий вопрос." in day["text"]
 
 
-def test_disabled_memory_refreshes_summary_after_failed_generation(flow_store):
+def test_disabled_memory_writes_no_summary_after_failed_generation(flow_store):
     store, learner = flow_store, "demo-nika-04"
     topic = "math.g4.fractions.numerator_denominator"
     password = "Synthetic failure memory password 123"
@@ -109,10 +109,15 @@ def test_disabled_memory_refreshes_summary_after_failed_generation(flow_store):
                "messages": [{"role": "user", "content": "Сообщение без ответа."}]}
     assert client.post("/v1/chat/completions", headers=headers, json=request).status_code == 502
     assert [row["content"] for row in store.list_learning_messages(session["id"])] == ["Сообщение без ответа."]
+    assert saved_summaries(store, learner, actor) == []
+    assert client.post("/v1/chat/completions", headers=headers, json=request).status_code == 409
+    assert len(rag.calls) == 1 and saved_summaries(store, learner, actor) == []
+
+    # Once memory is on again, a read builds the summary with the same delivery status.
+    enabled = TestClient(create_app(settings=Settings(personal_memory_enabled=True), store=store,
+                                    runtime=ControlledRuntime(0), rag_service=InspectableRag()))
+    assert enabled.get(f"/learners/{learner}/conversation-memory", headers=headers).status_code == 200
     summaries = saved_summaries(store, learner, actor)
-    assert {row["kind"] for row in summaries} == {"day", "rolling7"}
     day = next(row["payload"] for row in reversed(summaries) if row["kind"] == "day")
     assert day["source_count"] == 1 and "Сообщение без ответа." in day["text"]
     assert day["facts"][0]["delivery_status"] == "unknown_outcome"
-    assert client.post("/v1/chat/completions", headers=headers, json=request).status_code == 409
-    assert len(rag.calls) == 1 and saved_summaries(store, learner, actor) == summaries

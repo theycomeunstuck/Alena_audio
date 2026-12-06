@@ -59,7 +59,11 @@
 /* Full lesson workflow (unified application) */
 .lesson-text { margin: 10px 0; padding: 12px; background: #fff; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.6 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; }
 .memory-changes-list { display: grid; gap: 8px; margin: 10px 0; }
+.memory-heading-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 12px; }
 .memory-change-item { padding: 10px; background: #fff; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
 .memory-change-item .change-meta { color: var(--muted); font-size: 11px; margin-top: 4px; }
+.memory-change-evidence { display: grid; justify-items: start; gap: 4px; margin-top: 6px; }
+.memory-change-evidence a.text-button { padding-left: 0; font-size: 11px; }
+.memory-change-evidence blockquote { margin: 0; padding-left: 8px; border-left: 2px solid var(--line); white-space: pre-wrap; }
 .memory-change-actions { display: flex; gap: 8px; margin-top: 8px; }
 #guided-lesson-toggle { margin: 6px 0 2px; }

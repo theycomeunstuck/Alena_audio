@@ -15,6 +15,7 @@ from psycopg2.extras import Json
 from .conversation_retrieval import (CHUNK_RECIPE, ConversationEmbedder, _hash, chunk_conversation_messages,
                                      conversation_snapshot_fingerprint, read_own_messages, unit_vector,
                                      ConversationRetrievalUnavailable)
+from .memory_epoch import MemoryErasedDuringProcessing, capture_epoch, require_epoch
 
 
 CLASSIFICATION_METHOD = "bge-m3-prototype-v1"
@@ -163,13 +164,21 @@ def rebuild_dialogue_catalog(store, runtime, learner_id, actor_id, *, classifier
     """
     if not callable(getattr(store, "_connect", None)):
         raise ConversationRetrievalUnavailable("Catalog storage is unavailable")
+    try:
+        epoch = capture_epoch(store, learner_id)
+        return _rebuild_dialogue_catalog(store, runtime, learner_id, actor_id, classifier, epoch)
+    except MemoryErasedDuringProcessing as exc:
+        raise DialogueCatalogConflict(str(exc)) from exc
+
+
+def _rebuild_dialogue_catalog(store, runtime, learner_id, actor_id, classifier, epoch):
     initial = _current(store)
     expected_generation = initial["generation"] if initial else 0
     messages = read_own_messages(store, learner_id, actor_id)
     fingerprint = conversation_snapshot_fingerprint(messages)
     watermark = max((message.get("source_order", 0) for message in messages), default=0)
     chunks = chunk_conversation_messages(messages, learner_id, actor_id)
-    embedder = ConversationEmbedder(store, runtime, learner_id, actor_id)
+    embedder = ConversationEmbedder(store, runtime, learner_id, actor_id, memory_epoch=epoch)
     vectors = embedder.source_vectors([chunk["text"] for chunk in chunks])
     classified, metadata = (classifier(chunks, vectors, embedder) if classifier is not None
                             else classify_chunks(chunks, vectors, embedder))
@@ -179,11 +188,13 @@ def rebuild_dialogue_catalog(store, runtime, learner_id, actor_id, *, classifier
         raise ValueError("Classifier replacement is incomplete or has no immutable recipe")
     summary = summarize_catalog(classified, metadata, fingerprint)
     # Appends and delivery completion can both change the eligible archive.
-    if conversation_snapshot_fingerprint(read_own_messages(store, learner_id, actor_id)) != fingerprint:
-        raise DialogueCatalogConflict("Conversation archive changed during classification; retry the current snapshot")
+    current_fingerprint = conversation_snapshot_fingerprint(read_own_messages(store, learner_id, actor_id))
     embedder.check()
     with store._connect() as connection, connection.cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('dialogue_catalog_global_current',0))")
+        require_epoch(cur, learner_id, epoch)
+        if current_fingerprint != fingerprint:
+            raise DialogueCatalogConflict("Conversation archive changed during classification; retry the current snapshot")
         cur.execute("SELECT generation,recipe_id FROM teachcopilot.dialogue_catalog_classifier WHERE singleton FOR UPDATE")
         current = cur.fetchone()
         actual_generation = current["generation"] if current else 0

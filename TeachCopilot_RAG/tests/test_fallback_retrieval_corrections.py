@@ -1,5 +1,6 @@
-"""Fallback retrieval attaches correction metadata without changing the delivered prompt."""
+"""Fallback retrieval keeps correction provenance and packs approved corrections."""
 from copy import deepcopy
+import json
 
 import pytest
 from psycopg2 import Error as DatabaseError
@@ -35,11 +36,12 @@ def run(store, question="Дословно про корабль Сокол", **k
 
 
 @pytest.mark.parametrize("marker", ["corrects_source_id", "superseded_by", "both"])
-def test_correction_markers_are_attached_after_selection_without_changing_prompt(monkeypatch, marker):
-    row = message(0, "Корабль Сокол был нарисован мной.",
-                  **({"superseded_by": "new-source"} if marker in {"superseded_by", "both"} else {}))
-    refs = {row["source_id"]: "old-source"} if marker in {"corrects_source_id", "both"} else {}
+def test_fallback_packs_teacher_correction_with_original(monkeypatch, marker):
+    row = message(0, "Корабль Сокол был нарисован мной.")
     baseline = run(Store([row]))
+    if marker in {"superseded_by", "both"}:
+        row.update(superseded_by="new-source", correction_text="Корабль Сокол нарисовал мой друг.")
+    refs = {row["source_id"]: "old-source"} if marker in {"corrects_source_id", "both"} else {}
     captured = {}
     original = retrieval._select_quotes
 
@@ -55,14 +57,19 @@ def test_correction_markers_are_attached_after_selection_without_changing_prompt
     selected_text, selected_quotes, selected_hits, _ = captured["original"]
     assert result["text"].encode("utf-8") == selected_text.encode("utf-8")
     assert result["system_text"].encode("utf-8") == selected_text.encode("utf-8")
-    assert result["system_text"].encode("utf-8") == baseline["system_text"].encode("utf-8")
-    assert result["text"].encode("utf-8") == baseline["text"].encode("utf-8")
+    if row.get("superseded_by"):
+        packed = json.loads(result["system_text"])["messages"][0]
+        assert packed["corrected"] is True
+        assert packed["correction"] == {"author_role": "teacher", "text": row["correction_text"]}
+    else:
+        assert result["system_text"].encode("utf-8") == baseline["system_text"].encode("utf-8")
+        assert result["text"].encode("utf-8") == baseline["text"].encode("utf-8")
     assert result["hits"] == selected_hits == baseline["hits"]
     assert store.correction_calls == [("child", [quote["source_id"] for quote in selected_quotes])]
     assert result["diagnostics"]["correction_refs_status"] == "ok"
     assert len(result["sources"]) == 1
     quote = result["sources"][0]
-    assert {k: v for k, v in quote.items() if k not in {"corrects_source_id", "superseded_by"}} == selected_quotes[0]
+    assert {k: v for k, v in quote.items() if k != "corrects_source_id"} == selected_quotes[0]
     assert quote.get("corrects_source_id") == ("old-source" if refs else None)
     assert quote.get("superseded_by") == ("new-source" if marker in {"superseded_by", "both"} else None)
     check = recall_quote_guard("Дословно про корабль Сокол", result["sources"], "пересказ")
@@ -70,7 +77,8 @@ def test_correction_markers_are_attached_after_selection_without_changing_prompt
 
 
 def test_lookup_exception_still_carries_superseded_by():
-    row = message(0, "Корабль Сокол был нарисован мной.", superseded_by="new-source")
+    row = message(0, "Корабль Сокол был нарисован мной.", superseded_by="new-source",
+                  correction_text="Корабль Сокол нарисовал мой друг.")
     store = CorrectionStore([row], fail=True)
     result = run(store)
     assert result["diagnostics"]["correction_refs_status"] == "unavailable"

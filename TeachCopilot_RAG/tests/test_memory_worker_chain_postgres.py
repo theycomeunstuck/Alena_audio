@@ -128,6 +128,7 @@ class LocalMemoryRag(RagService):
 
 def chain_settings(tags_url, tmp_path, *, graph_channel):
     return Settings(ollama_url=tags_url, context_tokens=16384,
+                    experimental_personal_graph_enabled=True,
                     memory_graph_channel=graph_channel,
                     personal_graph_password_file=str(tmp_path / "chain-missing-password.txt"))
 

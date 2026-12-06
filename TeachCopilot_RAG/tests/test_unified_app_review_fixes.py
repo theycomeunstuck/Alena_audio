@@ -177,8 +177,11 @@ def test_recall_database_outcome_maps_to_unavailable(unified_store, accounts, mo
 # --------------------------------------------------------------------- F6
 def test_candidate_acceptance_applies_canonically_in_one_transaction(unified_store, accounts):
     session_id = new_session(unified_store, accounts)
-    exchange(unified_store, accounts, session_id, "msg-f6-1", "хомяк – мой питомец",
-             "Я путаю числитель и знаменатель при сравнении дробей.")
+    exchange(unified_store, accounts, session_id, "msg-f6-1",
+             "хомяк – мой питомец, но я путаю числитель и знаменатель при сравнении дробей.",
+             "Разберём числитель и знаменатель.")
+    exchange(unified_store, accounts, session_id, "msg-f6-1-repeat",
+             "Всё ещё путаю числитель и знаменатель.", "Посмотрим на следующий пример.")
     service = build_service(unified_store, accounts, model_call=RecordingModelCall())
     result = service.process_session(LEARNER, accounts.teacher["id"], session_id,
                                      request_id="f6-run")
@@ -211,8 +214,11 @@ def test_candidate_acceptance_applies_canonically_in_one_transaction(unified_sto
 
 def test_queue_full_rolls_back_acceptance(unified_store, accounts, monkeypatch):
     session_id = new_session(unified_store, accounts)
-    exchange(unified_store, accounts, session_id, "msg-f6-2", "хомяк – мой питомец",
-             "Я путаю числитель и знаменатель при сравнении дробей.")
+    exchange(unified_store, accounts, session_id, "msg-f6-2",
+             "хомяк – мой питомец, но я путаю числитель и знаменатель при сравнении дробей.",
+             "Разберём числитель и знаменатель.")
+    exchange(unified_store, accounts, session_id, "msg-f6-2-repeat",
+             "Всё ещё путаю числитель и знаменатель.", "Посмотрим на следующий пример.")
     service = build_service(unified_store, accounts, model_call=RecordingModelCall())
     result = service.process_session(LEARNER, accounts.teacher["id"], session_id,
                                      request_id="f6-run-2")

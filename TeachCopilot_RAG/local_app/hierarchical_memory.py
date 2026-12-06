@@ -17,6 +17,9 @@ from zoneinfo import ZoneInfo
 
 from psycopg2.extras import Json
 
+from .memory_epoch import (MemoryErasedDuringProcessing, cancelled_by_erase, capture_epoch,
+                           memory_publication, require_epoch)
+
 
 ALGORITHM = "own-conversation-extracts-v1"
 RECENT_MESSAGE_LIMIT = 20
@@ -268,8 +271,17 @@ def build_conversation_memory(store, learner_id, actor_id, *, exclude_source_id=
         raise ValueError("learner_id and actor_id are required")
     if type(context_budget_bytes) is not int or context_budget_bytes < 0:
         raise ValueError("context_budget_bytes must be a nonnegative integer")
+    try:
+        epoch = capture_epoch(store, learner_id)
+        try:
+            learning_timezone = store.get_learner_learning_timezone(learner_id)
+        except KeyError:
+            with memory_publication(store, learner_id, epoch):
+                raise
+    except MemoryErasedDuringProcessing:
+        return {**cancelled_by_erase(), "method": "conversation_history", "available": False,
+                "system_text": "", "recent_messages": []}
     cutoff = _utc_timestamp(as_of) if as_of is not None else datetime.now(timezone.utc)
-    learning_timezone = store.get_learner_learning_timezone(learner_id)
     ZoneInfo(learning_timezone)
     options = {"learning_timezone": learning_timezone, "exclude_source_id": exclude_source_id, "as_of": cutoff}
     windows_reader = getattr(store, "get_own_conversation_message_windows", None)
@@ -289,13 +301,17 @@ def build_conversation_memory(store, learner_id, actor_id, *, exclude_source_id=
     days = [_day_payload(day, grouped[day]) for day in sorted(grouped)[-ACTIVE_DAY_LIMIT:]]
     scope = _fingerprint({"algorithm": ALGORITHM, "learner_id": learner_id, "actor_id": str(actor_id),
                           "usage": "own_conversation_without_reviewed_evidence"})
-    if days:
-        with store._connect() as conn, conn.cursor() as cur:
-            days = [_save_version(cur, learner_id, actor_id, "day", day["day"], scope, day) for day in days]
-            rolling = _rollup_payload(days)
-            rolling = _save_version(cur, learner_id, actor_id, "rolling7", None, scope, rolling)
-    else:
-        rolling = _rollup_payload([])
+    rolling = _rollup_payload([])
+    try:
+        if days or (epoch is not None and recent_messages):
+            with store._connect() as conn, conn.cursor() as cur:
+                require_epoch(cur, learner_id, epoch)
+                if days:
+                    days = [_save_version(cur, learner_id, actor_id, "day", day["day"], scope, day) for day in days]
+                    rolling = _save_version(cur, learner_id, actor_id, "rolling7", None, scope, _rollup_payload(days))
+    except MemoryErasedDuringProcessing:
+        return {**cancelled_by_erase(), "method": "conversation_history", "available": False,
+                "system_text": "", "recent_messages": []}
     system_text, selected_recent, budget = _model_context(days, recent_messages, context_budget_bytes)
     return {"method": "conversation_history", "algorithm": ALGORITHM, "available": bool(days or recent_messages),
         "learning_timezone": learning_timezone, "recent_messages": selected_recent,

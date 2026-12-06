@@ -13,7 +13,7 @@ def open_recommendation(page, ui_server, data):
     page.route("**/memory/jobs/source-review", lambda route: route.fulfill(json={"status": "completed", "result": data}))
     _login(page, ui_server.base_url, "teacher.ui@example.test")
     page.locator('.learner-item[data-id="demo-nika-04"]').click()
-    page.get_by_label("Тема", exact=True).select_option(TOPIC)
+    page.locator("#topic-select").select_option(TOPIC)
     page.get_by_role("button", name="Предложить следующий шаг").click()
     expect(page.locator("#next-step-status")).to_contain_text("готова к просмотру")
     return page.locator("#next-step-result")

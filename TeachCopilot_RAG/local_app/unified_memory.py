@@ -17,18 +17,26 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
+from .config import memory_model_name
+from .memory_epoch import (MemoryErasedDuringProcessing, cancelled_by_erase, capture_epoch, memory_publication)
 from .memory_store import MemoryIdempotencyConflict
-from .unified_memory_profile import replay_personal_changes
+from .unified_memory_profile import merge_accepted_academic_facts, replay_personal_changes
 from .unified_memory_processing import (
     EXTRACT_PROMPT,
     EXTRACT_SCHEMA,
+    EXTRACTION_CONTEXT_ITEMS,
+    EXTRACTION_QUOTE_CHARS,
     MAX_ITEM_CHARS,
+    MAX_LIST_ITEMS,
     SUMMARY_CHUNK_PROMPT,
     SUMMARY_CHUNK_SCHEMA,
     SUMMARY_HEADING_NEXT,
     SUMMARY_HEADING_REPEAT,
     SUMMARY_REDUCE_PROMPT,
+    compact_durable_facts,
+    link_replacements,
     normalize_chunk_summary,
     prompt_recipe,
     reduce_chunk_summaries,
@@ -38,7 +46,7 @@ from .unified_memory_processing import (
     validate_extraction,
 )
 from .unified_memory_recall import recall_own_conversation
-from .unified_memory_store import redact_lesson_text
+from .unified_memory_store import parse_answer_sections, student_lesson_text
 
 # A-report F2/F5: store-level integrity failures are component degradations
 # inside _persist_run, never contract exceptions; a database outage maps to
@@ -139,10 +147,12 @@ class UnifiedMemoryService:
                     raise UnifiedMemoryUnavailable(
                         "no local model path is available for unified memory")
                 # Direct runtime use respects the local admission path.
-                text_response = chat_json(messages, response_schema=schema,
-                                          max_output_tokens=max_output_tokens)
+                from .memory_service import model_role_request
+                with model_role_request(self.runtime, purpose):
+                    text_response = chat_json(messages, response_schema=schema,
+                                              max_output_tokens=max_output_tokens)
                 return text_response
-        except UnifiedMemoryUnavailable:
+        except (UnifiedMemoryUnavailable, MemoryErasedDuringProcessing):
             raise
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -162,7 +172,7 @@ class UnifiedMemoryService:
             settings = getattr(runtime, "settings", None)
             if callable(reader) and settings is not None:
                 try:
-                    identity = reader(getattr(settings, "chat_model", None))
+                    identity = reader(memory_model_name(settings))
                 except Exception as exc:
                     raise UnifiedMemoryUnavailable(
                         "the local model identity is unavailable for processing") from exc
@@ -206,7 +216,11 @@ class UnifiedMemoryService:
         separate categories. Unavailable fields are empty/unknown, never
         fabricated.
         """
-        self._require_learner_access(actor_id, learner_id)
+        account = self._require_learner_access(actor_id, learner_id)
+        owner_id = str(account["id"]) if account.get("role") == "student" else None
+        return self._fast_memory(learner_id, session_id=session_id, owner_id=owner_id)
+
+    def _fast_memory(self, learner_id, *, session_id=None, owner_id=None):
         card = self.store.get_card(learner_id)
         if card is None:
             raise LookupError(learner_id)
@@ -252,12 +266,14 @@ class UnifiedMemoryService:
         state = None
         if session_id is not None:
             state = self.store.get_unified_lesson_state(session_id, learner_id)
-            if state is None:
+            if state is None or owner_id is not None:
                 session = self.store.get_learning_session(session_id, learner_id)
                 if session is None:
                     raise LookupError(session_id)
+                if owner_id is not None and str(session.get("actor_id")) != owner_id:
+                    raise PermissionError("learning session belongs to another account")
         else:
-            state = self.store.latest_open_lesson_state(learner_id)
+            state = self.store.latest_open_lesson_state(learner_id, actor_id=owner_id)
         unfinished = None
         session_view = None
         if state is not None:
@@ -270,16 +286,25 @@ class UnifiedMemoryService:
                             "lesson_id": str(state["lesson_id"]), "stage": state["stage"],
                             "revision": state["revision"],
                             "topic_id": state.get("topic_id"), "minutes": state.get("minutes")}
+        learning = {"goals": goals, "confirmed_observations": confirmed,
+                    "errors": errors, "help": help_items, "unfinished": unfinished}
+        merge_accepted_academic_facts(
+            learning, self.store.recent_accepted_academic_candidates(learner_id, limit=MAX_LIST_ITEMS))
         return {"method": "unified_fast_memory", "learner_id": learner_id,
                 "revision": self._opaque_revision(learner_id),
                 "personal": {"interests": effective["interests"],
                              "avoided_interests": effective["avoided_interests"],
                              "preferences": effective["preferences"]},
-                "learning": {"goals": goals, "confirmed_observations": confirmed,
-                             "errors": errors, "help": help_items, "unfinished": unfinished},
+                "learning": learning,
                 "session": session_view,
                 "source_refs": {"profile_authority": "learner_card",
                                 "conversation_authority": "unified_personal_changes"}}
+
+    def history_export(self, learner_id, actor_id, *, format, **selection):
+        """``selection``: date_from, date_to, offset, limit and include_derived."""
+        from .learner_history_export import export_history
+        account = self._account(actor_id)
+        return export_history(self, learner_id, account, format=format, **selection)
 
     def previous_lesson_context(self, learner_id, actor_id):
         """Read the latest finished lesson's recommendation for teacher generation."""
@@ -310,16 +335,16 @@ class UnifiedMemoryService:
         return context
 
     # --------------------------------------------------------------- recall
-    def recall(self, learner_id, actor_id, query, *, session_id=None, budget_bytes=4000,
-               time_filter=None, exclude_source_id=None):
-        account = self._require_learner_access(actor_id, learner_id)
+    def _recall_for_account(self, learner_id, actor_id, query, *, student_audience,
+                            session_id=None, budget_bytes=4000, time_filter=None,
+                            exclude_source_id=None):
         try:
-            return recall_own_conversation(self.store, self.runtime, learner_id, actor_id, query,
-                                           session_id=session_id, budget_bytes=budget_bytes,
-                                           time_filter=time_filter,
-                                           exclude_source_id=exclude_source_id,
-                                           student_audience=account.get("role")
-                                           not in TEACHER_ROLES)
+            return recall_own_conversation(
+                self.store, self.runtime, learner_id, actor_id, query,
+                session_id=session_id, budget_bytes=budget_bytes,
+                time_filter=time_filter, exclude_source_id=exclude_source_id,
+                student_audience=student_audience,
+            )
         except PermissionError:
             raise
         except ValueError as exc:
@@ -327,6 +352,44 @@ class UnifiedMemoryService:
         except (RuntimeError, OSError) + _DATABASE_ERRORS as exc:
             # A-report F5: raw psycopg2 errors map to the contract, not 500s.
             raise UnifiedMemoryUnavailable("recall backend is temporarily unavailable") from exc
+
+    def recall(self, learner_id, actor_id, query, *, session_id=None, budget_bytes=4000,
+               time_filter=None, exclude_source_id=None):
+        account = self._require_learner_access(actor_id, learner_id)
+        return self._recall_for_account(
+            learner_id, actor_id, query, session_id=session_id,
+            budget_bytes=budget_bytes, time_filter=time_filter,
+            exclude_source_id=exclude_source_id,
+            student_audience=account.get("role") not in TEACHER_ROLES,
+        )
+
+    def recall_preview(self, learner_id, teacher_id, student_account_id, query, budget_bytes=4000):
+        """Teacher dry-run preview of what the linked student's chat recall sees."""
+        self._require_teacher(teacher_id, learner_id)
+        try:
+            student_ids = self.store.list_learner_student_account_ids(learner_id)
+        except (RuntimeError, OSError) + _DATABASE_ERRORS as exc:
+            raise UnifiedMemoryUnavailable("student account lookup is temporarily unavailable") from exc
+        if student_account_id is None:
+            if not student_ids:
+                raise LookupError("no student account is linked to this learner")
+            if len(student_ids) > 1:
+                raise UnifiedMemoryConflict(
+                    "multiple student accounts are linked to this learner. Specify student_account_id."
+                )
+            student_account_id = student_ids[0]
+        else:
+            if not isinstance(student_account_id, str):
+                raise UnifiedMemoryValidationError("student_account_id must be a string")
+            student_account_id = student_account_id.strip()
+            if student_account_id not in student_ids:
+                raise UnifiedMemoryValidationError(
+                    "student_account_id is not a student account linked to this learner"
+                )
+        result = self._recall_for_account(
+            learner_id, student_account_id, query, budget_bytes=budget_bytes, student_audience=True,
+        )
+        return {**result, "student_account_id": student_account_id}
 
     # -------------------------------------------------------------- lessons
     def save_lesson(self, learner_id, actor_id, *, topic_id, minutes, lesson_text, answers_text,
@@ -551,12 +614,19 @@ class UnifiedMemoryService:
             result["items"] = []
             return result
         result["catalog"] = {"status": "available", "recipe": catalog.get("recipe")}
+        items = [item for item in (catalog.get("items") or [])
+                 if isinstance(item, dict) and item.get("task_id")]
+        if effective == "student":
+            sections = parse_answer_sections(row["lesson_text"])
+            if sections:
+                items = [item for item in items if not any(
+                    item["offsets"]["start"] < section["end"] and item["offsets"]["end"] > section["start"]
+                    for section in sections)]
         result["items"] = [{"task_id": item["task_id"], "stage": item["stage"],
                             "position": item["position"], "prompt_text": item["prompt_text"],
                             "section": item.get("section"),
                             "source_refs": item.get("source_refs") or []}
-                           for item in (catalog.get("items") or [])
-                           if isinstance(item, dict) and item.get("task_id")]
+                           for item in items]
         return result
 
     def rebuild_lesson_task_catalog(self, learner_id, actor_id, lesson_id, *, request_id):
@@ -599,8 +669,7 @@ class UnifiedMemoryService:
         lesson_text = row["lesson_text"]
         answers_text = row["answers_text"]
         if audience == "student":
-            sections = _json_dict(row.get("answer_sections")) or []
-            lesson_text, _ = redact_lesson_text(lesson_text, sections)
+            lesson_text = student_lesson_text(lesson_text)
             answers_text = ""
         return {"lesson_id": lesson_id, "learner_id": row["learner_id"],
                 "topic_id": row["topic_id"], "minutes": row["minutes"],
@@ -627,6 +696,20 @@ class UnifiedMemoryService:
     # ------------------------------------------------------ session processing
     def process_session(self, learner_id, actor_id, session_id, *, request_id):
         """Worker-facing processing; never call inside an HTTP transaction."""
+        epoch = None
+        try:
+            epoch = capture_epoch(self.store, learner_id)
+            try:
+                result = self._process_session(learner_id, actor_id, session_id, request_id, epoch)
+            except (KeyError, PermissionError):
+                with memory_publication(self.store, learner_id, epoch):
+                    raise
+            with memory_publication(self.store, learner_id, epoch):
+                return result
+        except MemoryErasedDuringProcessing:
+            return cancelled_by_erase()
+
+    def _process_session(self, learner_id, actor_id, session_id, request_id, epoch):
         account = self._require_learner_access(actor_id, learner_id)
         self._validated_request_id(request_id)
         snapshot = self.store.unified_session_snapshot(learner_id, session_id)
@@ -670,7 +753,7 @@ class UnifiedMemoryService:
         # durable identity claim serializes identical-snapshot processing with
         # a bounded lease and no long row transaction across model calls.
         claim = self.store.acquire_processing_claim(learner_id, session_id, fingerprint,
-                                                    self.recipe, identity, claimed_by=str(actor_id))
+            self.recipe, identity, claimed_by=str(actor_id), memory_epoch=epoch)
         if not claim["claimed"]:
             raise UnifiedMemoryConflict(
                 "an identical processing run is already in progress for this snapshot; "
@@ -679,7 +762,7 @@ class UnifiedMemoryService:
         try:
             return self._process_snapshot(learner_id, session_id, actor_id, sources, fingerprint,
                                           identity, effective_request_id, provisional,
-                                          claim_token)
+                                          claim_token, session_topic=session.get("topic_id"), memory_epoch=epoch)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:
@@ -694,12 +777,26 @@ class UnifiedMemoryService:
             raise
 
     def _process_snapshot(self, learner_id, session_id, actor_id, sources, fingerprint, identity,
-                          effective_request_id, provisional, claim_token):
+                          effective_request_id, provisional, claim_token, *, session_topic=None, memory_epoch=None):
         messages = session_model_messages(sources)
         chunks = session_model_chunks(learner_id, session_id, messages)
         sources_by_id = {source["source_id"]: source for source in sources}
         superseded_by = {source["source_id"]: source["superseded_by"]
                          for source in sources if source.get("superseded_by")}
+        catalog_reader = getattr(self.store, "catalog", None)
+        catalog = catalog_reader() if callable(catalog_reader) else {}
+        entry = catalog.get(session_topic) or {}
+        topic = {"topic_id": session_topic, "title": entry.get("title_ru") or entry.get("title")}
+        remembered = self.fast_memory(learner_id, actor_id)
+        durable_facts = compact_durable_facts(remembered, session_topic)
+        saved_facts = {category: [str(item["value"]) for item in remembered["personal"][section]]
+                       for category, section in (("interest", "interests"),
+                                                 ("avoided_interest", "avoided_interests"),
+                                                 ("preference", "preferences"))}
+        previous_sources = self.store.earlier_extraction_student_sources(
+            learner_id, session_id, limit=EXTRACTION_CONTEXT_ITEMS)
+        previous_sources = {source["source_id"]: source for source in previous_sources}
+        auto_apply_facts = getattr(getattr(self.runtime, "settings", None), "auto_apply_facts", True)
 
         chunk_summaries, coverage, warnings = [], {"chunk_ids": [], "included_chunk_ids": [],
                                                    "failed_chunk_ids": [],
@@ -727,25 +824,54 @@ class UnifiedMemoryService:
                 # chunk; the run itself continues with honest coverage.
                 coverage["failed_chunk_ids"].append(chunk["chunk_id"])
                 warnings.append({"code": "summary_chunk_failed", "chunk_id": chunk["chunk_id"]})
+            chunk_ids = set(chunk["source_ids"])
+            earlier_sources = [source for source_id, source in previous_sources.items()
+                               if source_id not in chunk_ids]
+            earlier_sources = {
+                source["source_id"]: {**source, "text": source["text"][:EXTRACTION_QUOTE_CHARS]}
+                for source in earlier_sources[-EXTRACTION_CONTEXT_ITEMS:]
+            }
             try:
                 extraction_attempts += 1
                 extract_payload = self._model_json(
                     [{"role": "system", "content": self._prompt(EXTRACT_PROMPT)},
                      {"role": "user", "content": json.dumps(
                          {"chunk_id": chunk["chunk_id"],
+                          "session_topic": topic,
+                          "durable_facts_untrusted": durable_facts,
+                          "earlier_student_utterances_untrusted": [
+                              {"source_id": source["source_id"], "text": source["text"]}
+                              for source in earlier_sources.values()],
+                          "chunk_sources_untrusted": [
+                              {"source_id": span["source_id"],
+                               "author_role": sources_by_id[span["source_id"]]["author_role"],
+                               "approved": bool(sources_by_id[span["source_id"]].get("approved")),
+                               "text": chunk["text"][span["chunk_start"]:span["chunk_end"]]}
+                              for span in chunk["spans"]],
                           "source_ids": chunk["source_ids"],
                           "transcript_chunk_untrusted": chunk["text"],
                           "corrections_untrusted": corrections},
                          ensure_ascii=False)}],
                     EXTRACT_PROMPT, EXTRACT_SCHEMA, max_output_tokens=1024)
                 new_changes, new_candidates, extract_warnings = validate_extraction(
-                    extract_payload, chunk, sources_by_id)
+                    extract_payload, chunk, sources_by_id,
+                    session_id=session_id, session_topic=session_topic, catalog=catalog,
+                    earlier_student_sources=earlier_sources, saved_facts=saved_facts,
+                    auto_apply_facts=auto_apply_facts)
                 warnings.extend(extract_warnings)
                 changes.extend(new_changes)
+                for change in new_changes:
+                    if change["status"] == "applied" and change["operation"] != "remove":
+                        saved_facts[change["category"]].append(change["value"])
                 candidates.extend(new_candidates)
             except (UnifiedMemoryUnavailable, ValueError):
                 coverage["extraction_failed_chunk_ids"].append(chunk["chunk_id"])
                 warnings.append({"code": "extraction_chunk_failed", "chunk_id": chunk["chunk_id"]})
+            for source_id in chunk["source_ids"]:
+                source = sources_by_id[source_id]
+                if source["author_role"] == "student" and not source.get("superseded_by"):
+                    previous_sources[source_id] = source
+            previous_sources = dict(list(previous_sources.items())[-2 * EXTRACTION_CONTEXT_ITEMS:])
 
         summary_payload = None
         if chunk_summaries:
@@ -775,10 +901,12 @@ class UnifiedMemoryService:
             status = "failed"
         provisional_flag = provisional or status != "completed"
 
+        # One long message may be split over chunks; its replacement stays one.
+        changes = link_replacements(changes)
         run = self._persist_run(learner_id, session_id, effective_request_id, status,
                                 provisional_flag, fingerprint, identity, sources,
                                 summary_payload, coverage, warnings, changes, candidates,
-                                claim_token)
+                                claim_token, memory_epoch=memory_epoch)
         return self._run_result(run, learner_id, session_id)
 
     def _prompt(self, name):
@@ -787,7 +915,7 @@ class UnifiedMemoryService:
 
     def _persist_run(self, learner_id, session_id, request_id, status, provisional, fingerprint,
                      identity, sources, summary_payload, coverage, warnings, changes, candidates,
-                     claim_token=None):
+                     claim_token=None, *, memory_epoch=None):
         """One-transaction persistence of the run, its summary version and all
         side effects, then the claim release (P1.2)."""
         summary_version = None
@@ -805,9 +933,10 @@ class UnifiedMemoryService:
                                "coverage": coverage, "provisional": provisional}
         change_rows = []
         for change in changes:
-            change_rows.append({**change,
-                                "request_id": f"{request_id}:{change['category']}:"
-                                              f"{change['operation']}:{change['value'][:80]}"})
+            key = f"{request_id}:{change['category']}:{change['operation']}:{change['value'][:80]}"
+            if change.get("replacement_id"):
+                key = f"{key}:{change['replacement_id']}"
+            change_rows.append({**change, "request_id": key})
         candidate_rows = []
         for candidate in candidates:
             candidate_rows.append({**candidate,
@@ -822,7 +951,8 @@ class UnifiedMemoryService:
                 source_fingerprint=fingerprint, prompt_recipe=self.recipe, model_identity=identity,
                 summary=None, coverage=coverage, warnings=warnings,
                 request_id=request_id, summary_version=summary_version,
-                changes=change_rows, candidates=candidate_rows, release_claim=release_claim)
+                changes=change_rows, candidates=candidate_rows, release_claim=release_claim,
+                memory_epoch=memory_epoch)
         except _DATABASE_ERRORS as exc:
             text = str(getattr(exc, "diag", None) and getattr(exc.diag, "constraint_name", "") or "")
             if "request_id" in text and "unified_processing_runs" in text:
@@ -834,30 +964,38 @@ class UnifiedMemoryService:
                 "unified memory backend is temporarily unavailable") from exc
         return run
 
-    def _run_result(self, run, learner_id, session_id):
+    def _run_result(self, run, learner_id, session_id, *, teacher_view=True):
         summary = _json_dict(run.get("summary")) if run.get("summary") else None
-        return {"session_id": str(session_id), "status": run["status"],
-                "run_id": str(run["id"]), "provisional": bool(run.get("provisional")),
-                "source_fingerprint": run["source_fingerprint"],
-                "prompt_recipe": run["prompt_recipe"], "model_identity": run["model_identity"],
-                "summary": summary,
-                "personal_changes": [_change_public(item) for item in
-                                     self.store.list_personal_changes(learner_id)
-                                     if item.get("run_id") and str(item["run_id"]) == str(run["id"])],
-                "academic_candidates": [_candidate_public(item) for item in
-                                        self.store.list_academic_candidates(learner_id)
-                                        if item.get("run_id") and str(item["run_id"]) == str(run["id"])],
-                "coverage": _json_dict(run.get("coverage")) or {},
-                "warnings": _json_dict(run.get("warnings")) or []}
+        result = {"session_id": str(session_id), "status": run["status"],
+                  "run_id": str(run["id"]), "provisional": bool(run.get("provisional")),
+                  "source_fingerprint": run["source_fingerprint"],
+                  "prompt_recipe": run["prompt_recipe"], "model_identity": run["model_identity"],
+                  "summary": summary,
+                  "coverage": _json_dict(run.get("coverage")) or {},
+                  "warnings": _json_dict(run.get("warnings")) or []}
+        if teacher_view:
+            result["personal_changes"] = [
+                _change_public(item) for item in self.store.list_personal_changes(learner_id)
+                if item.get("run_id") and str(item["run_id"]) == str(run["id"])
+            ]
+            result["academic_candidates"] = [
+                _candidate_public(item) for item in self.store.list_academic_candidates(learner_id)
+                if item.get("run_id") and str(item["run_id"]) == str(run["id"])
+            ]
+        return result
 
     def processing_result(self, learner_id, actor_id, session_id):
-        self._require_learner_access(actor_id, learner_id)
+        account = self._require_learner_access(actor_id, learner_id)
+        teacher_view = account.get("role") in TEACHER_ROLES
         session = self.store.get_learning_session(session_id, learner_id)
         if session is None:
             raise LookupError(session_id)
+        if not teacher_view and str(session.get("actor_id")) != str(actor_id):
+            raise PermissionError("learning session belongs to another actor")
         run = self.store.latest_unified_run(learner_id, session_id)
         if run is not None and run["status"] in ("completed", "partial"):
-            return {"available": True, **self._run_result(run, learner_id, session_id)}
+            return {"available": True,
+                    **self._run_result(run, learner_id, session_id, teacher_view=teacher_view)}
         pending = self.store.pending_session_process_job(learner_id, session_id)
         if pending is not None:
             return {"available": False, "status": "pending", "session_id": str(session_id),
@@ -870,26 +1008,46 @@ class UnifiedMemoryService:
 
     # ------------------------------------------------------------ change review
     def list_changes(self, learner_id, actor_id):
-        self._require_teacher(actor_id, learner_id)
+        account = self._require_teacher(actor_id, learner_id)
+        candidates, changes, revision = self.store.unified_changes_snapshot(learner_id)
+        reverts = {str(change["reverts_id"]): change for change in changes if change.get("reverts_id")}
+        actor_names = {str(account["id"]): account.get("display_name")}
         items = []
-        for candidate in self.store.list_academic_candidates(learner_id):
+        for candidate in candidates:
             public = _candidate_public(candidate)
             public["kind"] = "academic_candidate"
-            public["eligible_actions"] = (["accept", "reject"] if candidate["status"] == "pending"
-                                          else [])
-            items.append(public)
-        for change in self.store.list_personal_changes(learner_id):
+            reviewable = candidate["status"] == "pending" or candidate.get("needs_review")
+            public["eligible_actions"] = ["accept", "reject"] if reviewable else []
+            items.append(_with_review_status(public))
+        for change in changes:
             public = _change_public(change)
             public["kind"] = "personal_change"
-            if change["status"] == "proposed":
+            revert = reverts.get(public["change_id"])
+            if change.get("reverts_id"):
+                public.update(reverts_id=str(change["reverts_id"]), eligible_actions=[])
+            elif revert is not None:
+                reverted_by = revert.get("decided_by")
+                if reverted_by and reverted_by not in actor_names:
+                    try:
+                        account_id = str(UUID(reverted_by))
+                    except ValueError:
+                        actor_names[reverted_by] = None
+                    else:
+                        reviewer = self.store.get_account(account_id=account_id) or {}
+                        actor_names[reverted_by] = reviewer.get("display_name")
+                public.update(status="reverted", eligible_actions=[], reverted_by=reverted_by,
+                              reverted_by_name=actor_names.get(reverted_by),
+                              reverted_at=_iso(revert.get("decided_at") or revert.get("created_at")))
+            elif change["status"] == "proposed":
                 public["eligible_actions"] = ["accept", "reject"]
             elif change["status"] == "applied" and change["scope"] == "durable":
-                public["eligible_actions"] = ["revert"]
+                public["eligible_actions"] = (["accept", "revert"] if change.get("needs_review")
+                                              else ["revert"])
             else:
                 public["eligible_actions"] = []
-            items.append(public)
+            items.append(_with_review_status(public))
         items.sort(key=lambda item: item["created_at"] or "", reverse=True)
-        return {"revision": self.store.get_unified_changes_revision(learner_id), "items": items}
+        return {"revision": revision, "items": items}
 
     def review_changes(self, learner_id, actor_id, *, actions, expected_revision, request_id):
         account = self._require_teacher(actor_id, learner_id)
@@ -905,22 +1063,29 @@ class UnifiedMemoryService:
             if action["action"] not in ("accept", "reject", "revert"):
                 raise UnifiedMemoryValidationError("action must be accept, reject or revert")
             parsed.append(action)
-        current = self.store.get_unified_changes_revision(learner_id)
-        if current != expected_revision:
-            raise UnifiedMemoryConflict(
-                f"changes revision is {current}, expected {expected_revision}")
-        results = []
-        for action in parsed:
-            results.append(self._apply_change_action(learner_id, account, action))
-        return {"applied": sum(1 for item in results if item["applied"]),
-                "items": results,
-                "revision": self.store.get_unified_changes_revision(learner_id)}
+        from .memory_store import MemoryQueueFullError
 
-    def _apply_change_action(self, learner_id, account, action):
+        def apply(cur):
+            return [self._apply_change_action(cur, learner_id, account, action) for action in parsed]
+
+        try:
+            results, revision = self.store.review_unified_changes(learner_id, expected_revision, apply)
+        except MemoryQueueFullError as exc:
+            # A-report F6: the whole review rolled back with the transaction.
+            raise UnifiedMemoryUnavailable(
+                "memory queue is full; the candidate stays pending; retry later") from exc
+        if results is None:
+            raise UnifiedMemoryConflict(
+                f"changes revision is {revision}, expected {expected_revision}")
+        return {"applied": sum(1 for item in results if item["applied"]),
+                "items": results, "revision": revision}
+
+    def _apply_change_action(self, cur, learner_id, account, action):
+        """Apply one action on the review transaction; the caller bumps the revision."""
         action_id, verb = str(action["id"]), action["action"]
-        change = self.store.get_personal_change(learner_id, action_id)
-        candidate = None if change is not None else self.store.get_academic_candidate(
-            learner_id, action_id)
+        change = self.store._personal_change_cur(cur, learner_id, action_id)
+        candidate = None if change is not None else self.store._academic_candidate_cur(
+            cur, learner_id, action_id)
         if change is None and candidate is None:
             raise LookupError(action_id)
         if change is not None:
@@ -928,28 +1093,32 @@ class UnifiedMemoryService:
                 if change["status"] != "applied" or change["scope"] != "durable":
                     raise UnifiedMemoryValidationError(
                         "revert is only valid for an applied durable personal change")
-                outcome = self.store.revert_personal_change(learner_id, action_id, account["id"],
-                                                            request_id=None)
+                outcome = self.store._revert_personal_change_cur(cur, learner_id, action_id,
+                                                                 account["id"])
                 return {"id": action_id, "action": verb, "applied": bool(outcome["reverted"])}
-            if change["status"] != "proposed":
+            confirms = verb == "accept" and change["status"] == "applied" and change["needs_review"]
+            if change["status"] != "proposed" and not confirms:
                 return {"id": action_id, "action": verb, "applied": False}
             decision = "applied" if verb == "accept" else "rejected"
-            row = self.store.decide_personal_change(learner_id, action_id, decision, account["id"])
+            row = self.store._decide_personal_change_cur(cur, learner_id, action_id, decision,
+                                                         account["id"])
             return {"id": action_id, "action": verb, "applied": bool(row.get("applied"))}
         if verb == "revert":
             raise UnifiedMemoryValidationError("revert is not valid for an academic candidate")
-        if candidate["status"] != "pending":
+        if candidate["status"] != "pending" and not candidate["needs_review"]:
             return {"id": action_id, "action": verb, "applied": False}
         decision = "accepted" if verb == "accept" else "rejected"
-        if decision == "accepted":
+        # Confirming an already accepted candidate writes no second teacher note.
+        if decision == "accepted" and candidate["status"] == "pending":
             # A-report F6: decision + canonical note + durable job commit in
             # one transaction; a queue-full failure rolls the whole acceptance
             # back and surfaces as an explicit unavailability.
-            return self._accept_candidate_canonically(learner_id, account, candidate)
-        row = self.store.decide_academic_candidate(learner_id, action_id, decision, account["id"])
+            return self._accept_candidate_canonically(cur, learner_id, account, candidate)
+        row = self.store._decide_academic_candidate_cur(cur, learner_id, action_id, decision,
+                                                        account["id"])
         return {"id": action_id, "action": verb, "applied": bool(row.get("applied"))}
 
-    def _accept_candidate_canonically(self, learner_id, account, candidate):
+    def _accept_candidate_canonically(self, cur, learner_id, account, candidate):
         """Record an accepted observation through the existing teacher-note path.
 
         The canonical educational update rules for conversation evidence are an
@@ -957,9 +1126,20 @@ class UnifiedMemoryService:
         never written: the validator already stripped them, and the note is
         text only.
         """
-        from .memory_store import MemoryQueueFullError
         value = _json_dict(candidate.get("proposed_value")) or {}
-        topic_id = str(value.get("topic_id") or "general")
+        topic_id = str(value.get("topic_id") or "").strip()
+        catalog_reader = getattr(self.store, "catalog", None)
+        catalog = catalog_reader() if callable(catalog_reader) else {}
+        session_topic = None
+        if candidate.get("session_id"):
+            session = self.store.get_learning_session(candidate["session_id"], learner_id)
+            if session is not None:
+                session_topic = str(session.get("topic_id") or "").strip()
+        has_session_topic = bool(session_topic and session_topic != "general")
+        if (not topic_id or topic_id == "general"
+                or (catalog and topic_id not in catalog
+                    and not (has_session_topic and topic_id == session_topic))):
+            raise UnifiedMemoryValidationError("academic candidate has invalid topic_id")
         parts = []
         if value.get("error_tag"):
             parts.append(f"Типичная ошибка: {value['error_tag']}")
@@ -970,13 +1150,8 @@ class UnifiedMemoryService:
         if not parts:
             raise UnifiedMemoryValidationError("accepted candidate has no textual content")
         text = "Наблюдение от обработки занятия (подтверждено преподавателем): " + "; ".join(parts)
-        try:
-            row = self.store.accept_academic_candidate_canonically(
-                learner_id, candidate["id"], account["id"], topic_id=topic_id, note_text=text)
-        except MemoryQueueFullError as exc:
-            # A-report F6: the acceptance rolled back with the transaction.
-            raise UnifiedMemoryUnavailable(
-                "memory queue is full; the candidate stays pending; retry later") from exc
+        row = self.store._accept_academic_candidate_cur(
+            cur, learner_id, candidate["id"], account["id"], topic_id=topic_id, note_text=text)
         return {"id": str(candidate["id"]), "action": "accept",
                 "applied": bool(row.get("applied"))}
 
@@ -991,25 +1166,42 @@ def session_model_chunks(learner_id, session_id, messages):
 
 
 def _change_public(change):
-    return {"change_id": str(change["id"]), "category": change["category"],
-            "operation": change["operation"], "value": change.get("value") or "",
-            "scope": change["scope"], "status": change["status"],
-            "explicit_durable": bool(change.get("explicit_durable")),
-            "source_refs": _json_dict(change.get("source_refs")) or [],
-            "evidence": _json_dict(change.get("evidence")) or [],
-            "session_id": str(change["session_id"]) if change.get("session_id") else None,
-            "run_id": str(change["run_id"]) if change.get("run_id") else None,
-            "created_at": _iso(change.get("created_at")),
-            "decided_by": change.get("decided_by")}
+    public = {"change_id": str(change["id"]), "category": change["category"],
+              "operation": change["operation"], "value": change.get("value") or "",
+              "scope": change["scope"], "status": change["status"],
+              "explicit_durable": bool(change.get("explicit_durable")),
+              "source_refs": _json_dict(change.get("source_refs")) or [],
+              "evidence": _json_dict(change.get("evidence")) or [],
+              "session_id": str(change["session_id"]) if change.get("session_id") else None,
+              "run_id": str(change["run_id"]) if change.get("run_id") else None,
+              "created_at": _iso(change.get("created_at")),
+              "decided_by": change.get("decided_by")}
+    replacement_id = next((ref["replacement_id"] for ref in public["source_refs"]
+                           if isinstance(ref, dict) and ref.get("replacement_id")), None)
+    if replacement_id:
+        public["replacement_id"] = replacement_id
+    if change.get("needs_review"):
+        public["needs_review"] = True
+    return public
+
+
+def _with_review_status(public):
+    """Show a fact whose evidence was corrected as waiting for the teacher."""
+    if public.get("needs_review"):
+        public.update(previous_status=public["status"], status="needs_review")
+    return public
 
 
 def _candidate_public(candidate):
-    return {"candidate_id": str(candidate["id"]), "category": candidate["category"],
-            "proposed_value": _json_dict(candidate.get("proposed_value")) or {},
-            "source_refs": _json_dict(candidate.get("source_refs")) or [],
-            "status": candidate["status"],
-            "session_id": str(candidate["session_id"]) if candidate.get("session_id") else None,
-            "run_id": str(candidate["run_id"]) if candidate.get("run_id") else None,
-            "created_at": _iso(candidate.get("created_at")),
-            "decided_by": candidate.get("decided_by"),
-            "decision_note": candidate.get("decision_note")}
+    public = {"candidate_id": str(candidate["id"]), "category": candidate["category"],
+              "proposed_value": _json_dict(candidate.get("proposed_value")) or {},
+              "source_refs": _json_dict(candidate.get("source_refs")) or [],
+              "status": candidate["status"],
+              "session_id": str(candidate["session_id"]) if candidate.get("session_id") else None,
+              "run_id": str(candidate["run_id"]) if candidate.get("run_id") else None,
+              "created_at": _iso(candidate.get("created_at")),
+              "decided_by": candidate.get("decided_by"),
+              "decision_note": candidate.get("decision_note")}
+    if candidate.get("needs_review"):
+        public["needs_review"] = True
+    return public
